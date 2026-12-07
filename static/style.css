@@ -1138,3 +1138,12 @@ audio { width:100%; border-radius:8px; }
   .api-key-row { flex-direction:column; }
   .copy-btn { width:100%; justify-content:center; }
 }
+
+/* AI agent call button */
+.ai-call-btn {
+  margin-top: 10px;
+  background: linear-gradient(135deg, #8b5cf6, #6366f1);
+  color: #fff;
+  box-shadow: 0 0 16px rgba(139,92,246,.25);
+}
+.ai-call-btn:hover { box-shadow: 0 0 28px rgba(139,92,246,.45); }

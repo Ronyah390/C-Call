@@ -49,7 +49,13 @@ def md5(value):
     return hashlib.md5(value.encode()).hexdigest()
 
 
+# SIP_BIND_IP: send all SIP/RTP from this local address (e.g. a WireGuard tunnel to a BDIX VPS).
+BIND_IP = os.environ.get("SIP_BIND_IP", "").strip() or "0.0.0.0"
+
+
 def local_ip():
+    if BIND_IP != "0.0.0.0":
+        return BIND_IP
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect((SERVER, PORT))
@@ -114,13 +120,13 @@ def parse_sdp(reply):
 
 LOCAL_IP = local_ip()
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.bind(("0.0.0.0", 0))
+sock.bind((BIND_IP, 0))
 LOCAL_PORT = sock.getsockname()[1]
 sock.settimeout(1)
 
 # Create RTP socket and keep it open — port is advertised in SDP, must stay bound
 rtp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-rtp_sock.bind(("0.0.0.0", 0))
+rtp_sock.bind((BIND_IP, 0))
 rtp_port = rtp_sock.getsockname()[1]
 
 call_id = f"call-{token(16)}@{LOCAL_IP}"

@@ -25,6 +25,8 @@
     <span class="stat-num">
       {% if call.call_type == 'direct' %}
         One-way Call
+      {% elif call.call_type == 'ai' %}
+        AI Agent
       {% else %}
         {{ call.flow_name or 'IVR Flow' }}
       {% endif %}
@@ -115,16 +117,16 @@
 {% endif %}
 
 <!-- IVR Journey Timeline Card -->
-{% if call.call_type == 'ivr' %}
+{% if call.call_type in ('ivr', 'ai') %}
 <section class="card">
-  <h2>Customer Journey — Step-by-Step <span class="muted small" id="ev-count"></span></h2>
+  <h2>{{ 'AI Conversation' if call.call_type == 'ai' else 'Customer Journey' }} — Step-by-Step <span class="muted small" id="ev-count"></span></h2>
   <ol class="timeline" id="timeline" style="margin-top: 15px;">
     {% for e in events %}
       <li class="ev {{ e.event_type }}">
         <span class="ev-type">{{ e.event_type }}</span>
         {% if e.digit %}<span class="key">{{ e.digit }}</span>{% endif %}
         {% if e.node_name %}<span class="ev-node">{{ e.node_name }}</span>{% endif %}
-        {% if e.response_ms %}<span class="muted small">{{ e.response_ms }}ms to respond</span>{% endif %}
+        {% if e.response_ms %}<span class="muted small">{{ e.response_ms }}ms {{ 'until AI spoke' if call.call_type == 'ai' else 'to respond' }}</span>{% endif %}
         {% if e.detail %}<span class="muted small">{{ e.detail }}</span>{% endif %}
         <span class="ev-time muted small">+{{ (e.at_offset_ms / 1000) | round(1) }}s</span>
       </li>
@@ -144,14 +146,17 @@ const liveBadge = document.getElementById('live-badge');
 const hangupBtn = document.getElementById('hangup-btn');
 const emptyNote = document.getElementById('empty-note');
 
+function esc(t) {
+  return String(t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 function row(e) {
   const li = document.createElement('li');
   li.className = 'ev ' + e.event_type;
   const parts = [`<span class="ev-type">${e.event_type}</span>`];
   if (e.digit) parts.push(`<span class="key">${e.digit}</span>`);
   if (e.node_name) parts.push(`<span class="ev-node">${e.node_name}</span>`);
-  if (e.response_ms) parts.push(`<span class="muted small">${e.response_ms}ms to respond</span>`);
-  if (e.detail) parts.push(`<span class="muted small">${e.detail}</span>`);
+  if (e.response_ms) parts.push(`<span class="muted small">${e.response_ms}ms ${CALL_TYPE === 'ai' ? 'until AI spoke' : 'to respond'}</span>`);
+  if (e.detail) parts.push(`<span class="muted small">${esc(e.detail)}</span>`);
   parts.push(`<span class="ev-time muted small">+${(e.at_offset_ms/1000).toFixed(1)}s</span>`);
   li.innerHTML = parts.join('');
   return li;
@@ -193,7 +198,7 @@ async function poll() {
   }
 
   // Update timeline events for IVR
-  if (CALL_TYPE === 'ivr' && timeline) {
+  if ((CALL_TYPE === 'ivr' || CALL_TYPE === 'ai') && timeline) {
     if (d.events.length > timeline.children.length) {
       for (let i = timeline.children.length; i < d.events.length; i++) {
         timeline.appendChild(row(d.events[i]));

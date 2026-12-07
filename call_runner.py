@@ -135,7 +135,8 @@ def _persist_event(call_id: int, ev: Event) -> None:
     )
 
 
-def _run_ivr_thread(call_id: int, target_dial: str, flow: Flow, sip: dict[str, str]) -> None:
+def _run_ivr_thread(call_id: int, target_dial: str, flow: Flow | None, sip: dict[str, str],
+                    agent=None) -> None:
     """Runs a single interactive IVR call in a background thread."""
     def on_event(ev: Event) -> None:
         try:
@@ -151,7 +152,9 @@ def _run_ivr_thread(call_id: int, target_dial: str, flow: Flow, sip: dict[str, s
             pass
 
     record = os.environ.get("RECORD_CALLS", "1") == "1"
-    call = IvrCall(target_dial, flow, sip, on_event, record=record)
+    max_secs = agent.cfg.max_call_s + 30 if agent is not None else None
+    call = IvrCall(target_dial, flow, sip, on_event, record=record,
+                   max_call_seconds=max_secs, agent=agent)
     
     # Register call globally to enable UI cancellations
     _active_ivr_calls[call_id] = call
@@ -322,3 +325,88 @@ def start_direct_call(number: str, audio_name: str, repeat_count: int, message_t
 def start_direct_bulk(numbers: list[str], audio_name: str, repeat_count: int, message_text: str = "", audio_mode: str = "tts") -> list[int]:
     """Launch multiple direct calls in parallel."""
     return [start_direct_call(number, audio_name, repeat_count, message_text, audio_mode) for number in numbers]
+
+
+# --- AI agent calls ---
+
+def ai_agent_config():
+    """Build the AI agent configuration from Settings."""
+    from ai_agent import (AgentConfig, DEFAULT_ELEVENLABS_MODEL, DEFAULT_GEMINI_MODEL, DEFAULT_GEMINI_TTS_MODEL, DEFAULT_GREETING, DEFAULT_LLM_MODEL, DEFAULT_LOCAL_MODEL,
+                          DEFAULT_LOCAL_URL, DEFAULT_SYSTEM_PROMPT, DEFAULT_TTS_MODEL)
+
+    def num(key: str, default: int) -> int:
+        try:
+            return int(db.get_setting(key, str(default)) or default)
+        except ValueError:
+            return default
+
+    return AgentConfig(
+        api_key=db.get_setting("OPENROUTER_API_KEY", "") or os.environ.get("OPENROUTER_API_KEY", ""),
+        brain_provider=(db.get_setting("AI_BRAIN_PROVIDER", "") or "gemini"),
+        gemini_api_key=db.get_setting("GEMINI_API_KEY", "") or os.environ.get("GEMINI_API_KEY", ""),
+        openai_api_key=db.get_setting("OPENAI_API_KEY", "") or os.environ.get("OPENAI_API_KEY", ""),
+        realtime_model=db.get_setting("AI_REALTIME_MODEL", "") or "gpt-realtime-2.1-mini",
+        realtime_voice=db.get_setting("AI_REALTIME_VOICE", "") or "marin",
+        realtime_voice_engine=db.get_setting("AI_REALTIME_VOICE_ENGINE", "") or "fish",
+        gemini_model=db.get_setting("AI_GEMINI_MODEL", "") or DEFAULT_GEMINI_MODEL,
+        local_url=db.get_setting("AI_LOCAL_URL", "") or os.environ.get("AI_LOCAL_URL", "") or DEFAULT_LOCAL_URL,
+        local_token=db.get_setting("AI_LOCAL_TOKEN", "") or os.environ.get("AI_SERVER_TOKEN", ""),
+        local_model=db.get_setting("AI_LOCAL_MODEL", "") or DEFAULT_LOCAL_MODEL,
+        local_voice=db.get_setting("AI_LOCAL_VOICE", "") or "fish",
+        local_speaker=db.get_setting("AI_LOCAL_SPEAKER", ""),
+        elevenlabs_api_key=db.get_setting("ELEVENLABS_API_KEY", "") or os.environ.get("ELEVENLABS_API_KEY", ""),
+        elevenlabs_model=db.get_setting("AI_ELEVENLABS_MODEL", "") or DEFAULT_ELEVENLABS_MODEL,
+        elevenlabs_voice=db.get_setting("AI_ELEVENLABS_VOICE", ""),
+        gemini_tts_model=db.get_setting("AI_GEMINI_TTS_MODEL", "") or DEFAULT_GEMINI_TTS_MODEL,
+        gemini_tts_voice=db.get_setting("AI_GEMINI_TTS_VOICE", "") or "Kore",
+        llm_model=db.get_setting("AI_LLM_MODEL", "") or DEFAULT_LLM_MODEL,
+        tts_model=db.get_setting("AI_TTS_MODEL", "") or DEFAULT_TTS_MODEL,
+        tts_voice=db.get_setting("AI_TTS_VOICE", ""),
+        system_prompt=db.get_setting("AI_SYSTEM_PROMPT", "") or DEFAULT_SYSTEM_PROMPT,
+        knowledge=db.get_setting("AI_KNOWLEDGE", ""),
+        greeting=("" if db.get_setting("AI_GREETING_ON", "1") == "0"          # greeting switched off
+                  else db.get_setting("AI_GREETING", "") or DEFAULT_GREETING),
+        silence_ms=num("AI_SILENCE_MS", 600),
+        max_call_s=num("AI_MAX_CALL_SECONDS", 300),
+        barge_in=db.get_setting("AI_BARGE_IN", "1") != "0",
+        fillers=db.get_setting("AI_FILLERS", "1") != "0",
+    )
+
+
+def _brain_label(cfg) -> str:
+    return {"openai_realtime": cfg.realtime_model, "gemini": cfg.gemini_model,
+            "local": f"GPU {cfg.local_model} + {cfg.local_voice} voice"}.get(cfg.brain_provider, cfg.llm_model)
+
+
+def start_ai_call(number: str, *, name: str = "") -> int:
+    """Place an outbound call handled end-to-end by the AI voice agent."""
+    from ai_agent import AgentSession
+
+    if not sip_ready():
+        raise RuntimeError("SIP credentials not configured. Open Settings first.")
+    cfg = ai_agent_config()
+    problem = cfg.missing_key()
+    if problem:
+        raise RuntimeError(problem)
+
+    normalized = normalize_phone_number(number)
+    sip = sip_config()
+    dial_target = format_dial_number(normalized, db.get_setting("ASTERISK_DIAL_FORMAT", "local_bd"))
+
+    with _lock:
+        contact_id = upsert_contact(normalized, name)
+        call_id = db.insert_returning_id(
+            """
+            INSERT INTO calls (contact_id, number, status, attempt_no, call_type, message)
+            VALUES (?, ?, 'initiated', ?, 'ai', ?)
+            """,
+            (contact_id, normalized, _attempt_no(contact_id), f"AI agent · {_brain_label(cfg)}"),
+        )
+
+    if cfg.brain_provider == "openai_realtime":
+        from realtime_agent import RealtimeSession
+        session = RealtimeSession(cfg)
+    else:
+        session = AgentSession(cfg)
+    _executor.submit(_run_ivr_thread, call_id, dial_target, None, sip, session)
+    return call_id

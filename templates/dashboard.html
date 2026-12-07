@@ -123,6 +123,12 @@
       </div>
 
       <button class="call-btn" type="submit"><i class="ti ti-phone-outgoing"></i> Launch Call</button>
+      <button class="call-btn ai-call-btn" type="submit" name="ai_agent" value="1" formnovalidate
+              title="The AI agent holds a live Bangla/English conversation with the customer"
+              onclick="const n=this.form.querySelector('[name=number]'); if(!n.value.trim()){n.reportValidity(); return false;}">
+        <i class="ti ti-robot"></i> AI Agent Call
+      </button>
+      <div class="field-note"><i class="ti ti-info-circle"></i> AI Agent Call ignores the mode above: the AI greets the customer and holds a live conversation. Configure it in <a href="{{ url_for('settings') }}#ai-settings">Settings → AI Agent</a>.</div>
     </form>
 
     <!-- 2. Bulk Call Form -->
@@ -220,6 +226,8 @@
                 <td>
                   {% if c.call_type == 'direct' %}
                     <span class="mode-pill mode-custom">Direct Call</span>
+                  {% elif c.call_type == 'ai' %}
+                    <span class="mode-pill mode-tts"><i class="ti ti-robot"></i> AI Agent</span>
                   {% else %}
                     <span class="mode-pill mode-tts">{{ c.flow_name or 'IVR' }}</span>
                   {% endif %}

@@ -21,6 +21,7 @@ It runs with local SQLite by default, so a new Windows user can usually start it
 - **Provider transfer support** using SIP REFER when available.
 - **App-side bridge fallback** that can dial an agent and relay RTP audio if SIP REFER is blocked.
 - **SQLite by default**, with optional PostgreSQL/Docker mode through `DATABASE_URL`.
+- **AI phone agent** that holds a live Bangla/English conversation on outbound calls (see below).
 
 ## Transfer and Bridging Notes
 
@@ -123,6 +124,72 @@ Example JSON:
 
 Use the **Test Order Call** form on the Ecommerce page before integrating WooCommerce, Shopify, n8n, Zapier, or a custom backend.
 
+## AI Phone Agent
+
+The **AI Agent Call** button on the Dashboard places a call where an AI talks with the customer: it listens,
+answers in Bangla or English (matching the caller), and hangs up when the customer says goodbye.
+Configure it in **Settings → AI Agent**.
+
+### Recommended setup: own GPU server (fastest, ~0.4–0.6 s per reply)
+
+| Part | What runs it |
+| --- | --- |
+| Hearing (speech-to-text) | Hishab FastConformer on the GPU (Bangla), Whisper large-v3-turbo as backup |
+| Brain | NVIDIA Nemotron 3.5 Bolt E4B through Ollama on the GPU |
+| Voice | ElevenLabs `eleven_v4_turbo` (Bangladeshi voices, ~0.15 s), or Kokoro-82M / MMS on the GPU (free), or Gemini TTS |
+| Phone line | The C-Call SIP engine on the same GPU server; SIP/RTP leaves through a Bangladesh VPS over WireGuard so BD SIP providers accept it |
+
+**GPU needed:** ~7 GB VRAM (8 GB card works, 12 GB is comfortable), ~25 GB disk. Use a *dedicated* GPU: shared/time-sliced
+GPUs pause for 30–70 s at random, which makes calls go silent.
+
+**Install on the GPU server** (Ubuntu 22.04/24.04 with an NVIDIA driver):
+
+```bash
+git clone https://github.com/Ronyah390/C-Call.git && cd C-Call
+VPS_IP=<your BD VPS IP> VPS_WG_PUBKEY=<VPS WireGuard public key> bash gpu_server/setup_gpu.sh
+```
+
+On the Bangladesh VPS, allow the GPU through (the setup script prints the GPU's public key):
+
+```bash
+GPU_WG_PUBKEY=<key printed by setup_gpu.sh> bash gpu_server/setup_vps_route.sh
+```
+
+This installs Ollama + the E4B model, Hishab, Whisper, Kokoro and the app, and starts them as services
+(`ccall-ai`, `ccall-hishab`, `ccall-kokoro`, `ccall-app`). The panel listens only on the server itself; open it from your PC with:
+
+```bash
+ssh -L 5000:127.0.0.1:5000 -p <ssh port> ubuntu@<gpu ip>
+```
+
+then browse `http://127.0.0.1:5000`.
+
+**Then in Settings → AI Agent:**
+
+1. Brain: **Own GPU server**, address `http://127.0.0.1:8100`, model `hf.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB`.
+2. Voice: **ElevenLabs** (paste API key, voice id, model `eleven_v4_turbo`), or **Kokoro** for a free local voice.
+3. Fill **Knowledge base** with your real business facts (hours, prices, address). The agent never invents
+   business facts; if something is missing it says a representative will confirm.
+4. Optional: greeting on/off, barge-in (caller can interrupt).
+
+Then enter a number on the Dashboard and press **AI Agent Call**. Every turn (what the caller said, the reply and
+the response time) is shown on the call's detail page.
+
+### Cloud-only options (no GPU)
+
+In Settings → AI Agent you can instead pick **OpenAI Realtime**, **Google Gemini** or **OpenRouter** as the brain.
+These need only API keys, but replies take ~1–2 s.
+
+### Running cost (measured)
+
+- ElevenLabs `eleven_v4_turbo`: ~65 credits per call minute (≈ $0.01/min on the Creator plan).
+- Hearing and brain on your own GPU: no per-minute cost, only the GPU rental.
+
+### Licences
+
+Hishab FastConformer is CC-BY-NC (non-commercial): ask Hishab before commercial use, or use Whisper.
+Nemotron Bolt E4B (NVIDIA open model licence) and Kokoro-82M (Apache-2.0) allow commercial use.
+
 ## Manual Install
 
 ```powershell
@@ -169,6 +236,13 @@ Then run `run.bat`. If Docker is available, the launcher can start the included 
 | `static/style.css` | UI styling |
 | `run.bat` / `run.ps1` | Windows one-click launcher |
 | `seed_demo.py` | Optional solar-panel demo seeder |
+| `ai_agent.py` | AI phone agent: turn-taking, hearing/brain/voice providers, prompts |
+| `realtime_agent.py` | OpenAI Realtime speech-to-speech agent |
+| `gpu_server/ai_server.py` | GPU AI server: speech-to-text, Ollama proxy, local voices |
+| `gpu_server/hishab_stt.py` | Hishab Bangla speech-to-text service |
+| `gpu_server/kokoro_tts.py` | Kokoro-82M voice service |
+| `gpu_server/setup_gpu.sh` | One-shot GPU server install (AI, SIP app, WireGuard route) |
+| `gpu_server/setup_vps_route.sh` | Bangladesh VPS side of the SIP route |
 
 ## What Is Not Committed
 
@@ -182,6 +256,7 @@ The repository intentionally ignores:
 - recordings
 - local database files
 - logs
+- API key files such as `*-api.json`
 
 This prevents saved SIP credentials, API keys, phone numbers, recordings, and local call history from being pushed.
 
@@ -194,6 +269,9 @@ This prevents saved SIP credentials, API keys, phone numbers, recordings, and lo
 - **Transfer failed: REFER timed out:** Provider likely blocks SIP REFER. The app will try bridge fallback.
 - **Bridge failed:** Provider may block two simultaneous calls, or the agent did not answer.
 - **Audio conversion fails:** Install FFmpeg or set `FFMPEG_PATH` in `.env`.
+- **AI agent call is silent:** check `journalctl -u ccall-ai` on the GPU server. "waiting for a GPU slot" means the
+  GPU is shared and paused; move to a dedicated GPU.
+- **AI agent answers in the wrong language or invents facts:** fill the Knowledge base and keep replies short.
 
 ## License
 
