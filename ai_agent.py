@@ -1,0 +1,1098 @@
+"""AI voice agent for live SIP calls.
+
+After the call is answered, this module takes over the RTP stream:
+
+  caller audio --(energy VAD, turn detection)--> WAV
+      --> OpenRouter chat model with audio input (hears + thinks, streamed)
+      --> each finished sentence --> Fish Audio S3 TTS via OpenRouter (streamed PCM)
+      --> 8 kHz mu-law --> RTP back to the caller
+
+Latency tricks used:
+  * the greeting is generated while the phone is still ringing (and cached on disk),
+  * the model reply is streamed and spoken sentence by sentence,
+  * TTS audio is streamed and played while it is still downloading,
+  * the caller can interrupt (barge-in) and the agent stops talking at once.
+
+Pure Python (no audioop / numpy), so it runs on Python 3.13+.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import math
+import queue
+import re
+import struct
+import threading
+import time
+import urllib.error
+import urllib.request
+import wave
+from array import array
+from dataclasses import dataclass, field
+
+from audio import SOUNDS_DIR, ensure_dirs
+
+OPENROUTER_BASE = "https://openrouter.ai/api/v1"
+
+DEFAULT_LLM_MODEL = "google/gemini-2.5-flash-lite"      # OpenRouter (needs credit for audio)
+DEFAULT_GEMINI_MODEL = "gemini-flash-lite-latest"         # Google AI Studio free tier
+GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_TTS_MODEL = "fish-audio/s3-pro:free"
+DEFAULT_LOCAL_URL = "http://127.0.0.1:8100"
+DEFAULT_LOCAL_MODEL = "hf.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB"
+LOCAL_VOICES = ("fish", "openai", "elevenlabs", "gemini", "kokoro", "mms", "parler")
+DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-tts"   # Bangla + English, ~0.65 s to first audio
+DEFAULT_ELEVENLABS_MODEL = "eleven_v4_turbo"     # Bangla + English, ~150 ms to first audio
+DEFAULT_GREETING = "আসসালামু আলাইকুম! আমি আপনার এআই সহকারী। আপনাকে কীভাবে সাহায্য করতে পারি?"
+DEFAULT_SYSTEM_PROMPT = (
+    "You are a polite phone assistant for a Bangladeshi business. Speak the caller's language: "
+    "simple, natural Bangla by default, plain English if the caller speaks English. "
+    "Keep answers very short: usually 1-2 short sentences, because this is a phone call. "
+    "Never make up business information; if you don't have it, say a representative will confirm it."
+)
+
+_FORMAT_RULES = (
+    "\n\nOUTPUT FORMAT (strict, for a live phone call). Write exactly two lines that start with the "
+    "literal labels REPLY: and HEARD:, in this order (do not write 'Line 1' or 'Line 2'):\n"
+    "REPLY: <your spoken answer, short, natural, no markdown, no emojis, no lists>\n"
+    "HEARD: <exact transcript of what the caller just said, in the caller's language>\n"
+    "Write REPLY first: it is spoken while you are still writing. Start it with a short phrase.\n"
+    "Example:\nREPLY: জি, আমাদের অফিস সকাল দশটা থেকে সন্ধ্যা ছয়টা পর্যন্ত খোলা থাকে।\n"
+    "HEARD: আপনাদের অফিস কখন খোলা থাকে?\n"
+    "If the audio is only noise/silence, write 'REPLY:' with nothing after it.\n"
+    "If the caller says goodbye or the conversation is clearly finished, end your reply with the token [END].\n"
+    "NEVER invent business facts (address, prices, phone numbers, offers, stock, delivery times). "
+    "If they are not in the KNOWLEDGE BASE, say politely that a representative will confirm it."
+)
+
+_PLAIN_RULES = (
+    "\n\nThis is a live phone call. The caller's words reach you as text from Bangla speech recognition. "
+    "It writes by SOUND, so expect misspellings, and English words or sentences written in Bangla letters "
+    "(e.g. 'দুই ইউ নো ওয়াট ইজ স্মার্টফোন' = 'Do you know what is smartphone', 'গেলেক্স' = galaxy). "
+    "Always work out the most likely meaning and answer it; do not complain about the wording. "
+    "LANGUAGE: answer each turn in ONE language, never mixed. If most of the caller's words are English "
+    "(even though they reach you in Bangla letters, like 'ওয়াট ইজ দ্য ক্যাপিটাল অফ বাংলাদেশ'), answer fully "
+    "in English, in English letters. Otherwise answer fully in Bangla, and write any English word in Bangla "
+    "letters (গ্যালাক্সি, not Galaxy).\n"
+    "Write ONLY the words to say: short and natural, no labels, no markdown, no emojis, no lists, "
+    "no notes about tone. Usually 1-2 short sentences. Put a comma after the first few words so speech can start early.\n"
+    "Start directly with the answer; do not open with filler words like জি/হ্যাঁ/আচ্ছা.\n"
+    "General knowledge questions: answer them directly in 1-2 sentences (e.g. explain what a galaxy is); "
+    "do not ask 'what do you want to know', and do NOT add anything about a representative to them.\n"
+    "Business facts (office hours, address, prices, phone numbers, offers, stock, delivery times) come ONLY from "
+    "the KNOWLEDGE BASE. If it is not written there, never guess, not even 'usually': say a representative "
+    "will confirm it. Mention a representative ONLY for such business facts.\n"
+    "Only if the words are truly meaningless (pure noise), politely ask the caller to say it again "
+    "(never end the call for that).\n"
+    "Only when the caller says goodbye or clearly wants to finish, say goodbye and end with the token [END]."
+)
+
+_REPLY_LABEL = re.compile(r"(?:REPLY|Line\s*2)\s*[:：]\s*", re.I)
+_HEARD_LABEL = re.compile(r"(?:HEARD|Line\s*1)\s*[:：]\s*", re.I)
+
+
+def split_answer(txt: str) -> tuple[str, str]:
+    """Split a (possibly still streaming) model answer into (heard, reply).
+
+    Works in either order (REPLY first is requested, HEARD first is tolerated) and with
+    'Line 1:/Line 2:' labels when HEARD comes first. The caller's own words are never
+    returned as reply text.
+    """
+    r = _REPLY_LABEL.search(txt)
+    h = _HEARD_LABEL.search(txt)
+    if r and (not h or r.start() < h.start()):          # REPLY ... HEARD ...
+        reply = txt[r.end(): h.start() if h else len(txt)]
+        heard = txt[h.end():] if h else ""
+    elif h:                                              # HEARD ... REPLY ...
+        heard = txt[h.end(): r.start() if r else len(txt)]
+        reply = txt[r.end():] if r else ""
+    else:
+        head = txt.strip().upper()
+        if any(lbl.startswith(head) for lbl in ("REPLY:", "HEARD:", "LINE 1:", "LINE 2:")):
+            return "", ""                                # a label is still arriving
+        return "", txt                                   # model ignored the format: all of it is the reply
+    reply = re.sub(r"^\s*REPLY\s*[:：]\s*", "", reply, flags=re.I)
+    heard = re.sub(r"^\s*HEARD\s*[:：]\s*", "", heard.strip(), flags=re.I).strip()
+    return heard, reply
+
+
+# ---------------------------------------------------------------------------
+# G.711 codec + resampling (pure Python)
+# ---------------------------------------------------------------------------
+
+def _ulaw_decode_byte(u: int) -> int:
+    u = ~u & 0xFF
+    sign = u & 0x80
+    exponent = (u >> 4) & 0x07
+    mantissa = u & 0x0F
+    sample = ((mantissa << 3) + 0x84) << exponent
+    sample -= 0x84
+    return -sample if sign else sample
+
+
+def _alaw_decode_byte(a: int) -> int:
+    a ^= 0x55
+    sign = a & 0x80
+    exponent = (a >> 4) & 0x07
+    mantissa = a & 0x0F
+    if exponent == 0:
+        sample = (mantissa << 4) + 8
+    else:
+        sample = ((mantissa << 4) + 0x108) << (exponent - 1)
+    return sample if sign else -sample
+
+
+ULAW_DECODE = [_ulaw_decode_byte(i) for i in range(256)]
+ALAW_DECODE = [_alaw_decode_byte(i) for i in range(256)]
+
+_ULAW_EXP_LUT = [0] * 256
+for _i in range(256):
+    _v, _e = _i, 0
+    while _v > 1:
+        _v >>= 1
+        _e += 1
+    _ULAW_EXP_LUT[_i] = _e
+
+
+def _ulaw_encode_sample(sample: int) -> int:
+    BIAS, CLIP = 0x84, 32635
+    sign = 0x80 if sample < 0 else 0
+    if sample < 0:
+        sample = -sample
+    if sample > CLIP:
+        sample = CLIP
+    sample += BIAS
+    exponent = _ULAW_EXP_LUT[(sample >> 7) & 0xFF]
+    mantissa = (sample >> (exponent + 3)) & 0x0F
+    return ~(sign | (exponent << 4) | mantissa) & 0xFF
+
+
+# 16-bit linear -> mu-law lookup on the top 14 bits (fast and accurate enough for G.711).
+_ULAW_ENCODE_LUT = bytes(_ulaw_encode_sample((i - 8192) << 2) for i in range(16384))
+
+
+def pcm16_to_ulaw(samples: array) -> bytes:
+    lut = _ULAW_ENCODE_LUT
+    return bytes(lut[(s >> 2) + 8192] for s in samples)
+
+
+def decode_g711(payload: bytes, payload_type: int) -> array:
+    table = ALAW_DECODE if payload_type == 8 else ULAW_DECODE
+    return array("h", (table[b] for b in payload))
+
+
+class Resampler:
+    """Streaming down-sampler (e.g. 44.1 kHz -> 8 kHz) with a box anti-alias filter."""
+
+    def __init__(self, src_rate: int, dst_rate: int = 8000):
+        self.step = src_rate / dst_rate
+        self.half = max(1, int(self.step / 2))
+        self.buf = array("h")
+        self.pos = 0.0
+
+    def feed(self, samples: array) -> array:
+        self.buf.extend(samples)
+        out = array("h")
+        buf, step, half = self.buf, self.step, self.half
+        n = len(buf)
+        pos = self.pos
+        while pos + half < n:
+            c = int(pos)
+            lo = max(0, c - half)
+            hi = c + half + 1
+            seg = buf[lo:hi]
+            out.append(int(sum(seg) / len(seg)))
+            pos += step
+        keep_from = max(0, int(pos) - half)
+        if keep_from:
+            del self.buf[:keep_from]
+            pos -= keep_from
+        self.pos = pos
+        return out
+
+
+def pcm8k_to_wav(samples: array) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(8000)
+        w.writeframes(samples.tobytes())
+    return buf.getvalue()
+
+
+def _rms(samples: array) -> float:
+    if not samples:
+        return 0.0
+    return math.sqrt(sum(s * s for s in samples) / len(samples))
+
+
+# ---------------------------------------------------------------------------
+# OpenRouter helpers
+# ---------------------------------------------------------------------------
+
+class AgentError(RuntimeError):
+    pass
+
+
+def _request(api_key: str, path: str, body: dict, timeout: float = 60):
+    req = urllib.request.Request(
+        f"{OPENROUTER_BASE}{path}",
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "X-Title": "C-Call AI Agent",
+        },
+        method="POST",
+    )
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        try:
+            detail = json.loads(detail)["error"]["message"]
+        except Exception:
+            detail = detail[:300]
+        raise AgentError(f"OpenRouter {exc.code}: {detail}") from None
+    except urllib.error.URLError as exc:
+        raise AgentError(f"OpenRouter unreachable: {exc.reason}") from None
+
+
+def stream_tts_pcm(api_key: str, model: str, text: str, voice: str = ""):
+    """Yield (sample_rate, pcm16 bytes chunk) for `text` from an OpenRouter TTS model."""
+    body = {"model": model, "input": text, "response_format": "pcm"}
+    if voice:
+        body["voice"] = voice
+    resp = _request(api_key, "/audio/speech", body, timeout=60)
+    rate = 44100
+    m = re.search(r"rate=(\d+)", resp.headers.get("Content-Type", ""))
+    if m:
+        rate = int(m.group(1))
+    with resp:
+        leftover = b""
+        while True:
+            chunk = resp.read(4096)
+            if not chunk:
+                break
+            chunk = leftover + chunk
+            cut = len(chunk) & ~1
+            leftover = chunk[cut:]
+            if cut:
+                yield rate, chunk[:cut]
+
+
+def tts_to_mp3(api_key: str, model: str, text: str, voice: str = "") -> bytes:
+    """Return MP3 bytes (used by the Settings 'Test voice' button)."""
+    body = {"model": model, "input": text, "response_format": "mp3"}
+    if voice:
+        body["voice"] = voice
+    with _request(api_key, "/audio/speech", body, timeout=90) as resp:
+        return resp.read()
+
+
+def tts_to_ulaw(api_key: str, model: str, text: str, voice: str = "") -> bytes:
+    out = bytearray()
+    resampler = None
+    for rate, chunk in stream_tts_pcm(api_key, model, text, voice):
+        if resampler is None:
+            resampler = Resampler(rate, 8000)
+        samples = array("h")
+        samples.frombytes(chunk)
+        out += pcm16_to_ulaw(resampler.feed(samples))
+    return bytes(out)
+
+
+def stream_chat(api_key: str, model: str, messages: list, max_tokens: int = 300):
+    """Yield text deltas from a streamed chat completion."""
+    body = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": 0.4,
+        "stream": True,
+        "reasoning": {"enabled": False},
+    }
+    resp = _request(api_key, "/chat/completions", body, timeout=60)
+    with resp:
+        for raw in resp:
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                obj = json.loads(data)
+            except ValueError:
+                continue
+            if "error" in obj:
+                raise AgentError(f"Model error: {obj['error'].get('message', obj['error'])}")
+            for choice in obj.get("choices", []):
+                delta = (choice.get("delta") or {}).get("content")
+                if delta:
+                    yield delta
+
+
+def _local_req(cfg, path: str, data: bytes, ctype: str, timeout: float = 60):
+    headers = {"Content-Type": ctype}
+    if cfg.local_token:
+        headers["Authorization"] = f"Bearer {cfg.local_token}"
+    req = urllib.request.Request(cfg.local_url.rstrip("/") + path, data=data, headers=headers, method="POST")
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        raise AgentError(f"GPU server {exc.code}: {exc.read().decode('utf-8', 'replace')[:300]}") from None
+    except urllib.error.URLError as exc:
+        raise AgentError(f"GPU server unreachable ({cfg.local_url}): {exc.reason}") from None
+
+
+def local_stt(cfg, wav: bytes, language: str = "bn") -> str:
+    with _local_req(cfg, f"/stt?language={language}", wav, "audio/wav", timeout=30) as resp:
+        return (json.loads(resp.read().decode("utf-8")).get("text") or "").strip()
+
+
+def local_chat_stream(cfg, messages: list, max_tokens: int = 200):
+    """Yield text deltas from the GPU server's Ollama (OpenAI-compatible SSE)."""
+    body = json.dumps({"model": cfg.local_model, "messages": messages, "stream": True,
+                       "max_tokens": max_tokens, "temperature": 0.4,
+                       # no hidden "thinking": it wastes the token budget and adds ~1 s per reply
+                       "reasoning_effort": "none"}).encode("utf-8")
+    with _local_req(cfg, "/v1/chat/completions", body, "application/json", timeout=120) as resp:
+        for raw in resp:
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                obj = json.loads(data)
+            except ValueError:
+                continue
+            if "error" in obj:
+                raise AgentError(f"Model error: {obj['error']}")
+            for choice in obj.get("choices", []):
+                delta = (choice.get("delta") or {}).get("content")
+                if delta:
+                    yield delta
+
+
+def local_tts_pcm(cfg, text: str):
+    """Yield (rate, pcm16 chunk) from the GPU server's local Bangla voice."""
+    body = json.dumps({"text": text, "voice": cfg.local_voice, "speaker": cfg.local_speaker}).encode("utf-8")
+    with _local_req(cfg, "/tts", body, "application/json", timeout=60) as resp:
+        m = re.search(r"rate=(\d+)", resp.headers.get("Content-Type", ""))
+        rate = int(m.group(1)) if m else 16000
+        data = resp.read()
+    data = data[: len(data) - len(data) % 2]
+    for i in range(0, len(data), 8192):
+        yield rate, data[i:i + 8192]
+
+
+def stream_elevenlabs_pcm(api_key: str, model: str, voice_id: str, text: str):
+    """Yield (16000, pcm16 chunk) from ElevenLabs, streamed as it is generated."""
+    url = (f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream"
+           f"?output_format=pcm_16000")
+    body = json.dumps({"text": text, "model_id": model or DEFAULT_ELEVENLABS_MODEL}).encode("utf-8")
+    req = urllib.request.Request(url, data=body, method="POST",
+                                 headers={"xi-api-key": api_key, "Content-Type": "application/json"})
+    try:
+        resp = urllib.request.urlopen(req, timeout=30)
+    except urllib.error.HTTPError as exc:
+        raise AgentError(f"ElevenLabs voice failed ({exc.code}): {exc.read()[:200].decode('utf-8', 'replace')}")
+    with resp:
+        leftover = b""
+        while True:
+            chunk = resp.read(3200)
+            if not chunk:
+                break
+            chunk = leftover + chunk
+            cut = len(chunk) & ~1
+            leftover = chunk[cut:]
+            if cut:
+                yield 16000, chunk[:cut]
+
+
+def stream_gemini_tts_pcm(api_key: str, model: str, voice: str, text: str):
+    """Yield (24000, pcm16 chunk) from Gemini text-to-speech, streamed (SSE)."""
+    url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
+           f"{model or DEFAULT_GEMINI_TTS_MODEL}:streamGenerateContent?alt=sse")
+    body = {"contents": [{"parts": [{"text": text}]}],
+            "generationConfig": {"responseModalities": ["AUDIO"],
+                                 "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice or "Kore"}}}}}
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST",
+                                 headers={"x-goog-api-key": api_key, "Content-Type": "application/json"})
+    try:
+        resp = urllib.request.urlopen(req, timeout=30)
+    except urllib.error.HTTPError as exc:
+        raise AgentError(f"Gemini voice failed ({exc.code}): {exc.read()[:200].decode('utf-8', 'replace')}")
+    with resp:
+        for raw in resp:
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            try:
+                obj = json.loads(line[5:])
+            except ValueError:
+                continue
+            for part in (obj.get("candidates") or [{}])[0].get("content", {}).get("parts", []):
+                data = (part.get("inlineData") or {}).get("data")
+                if data:
+                    pcm = base64.b64decode(data)
+                    yield 24000, pcm[: len(pcm) - len(pcm) % 2]
+
+
+def voice_pcm(cfg, text: str):
+    """The agent's voice for this config: local GPU voice or Fish (OpenRouter)."""
+    if cfg.uses_local_voice():
+        yield from local_tts_pcm(cfg, text)
+    elif cfg.brain_provider == "local" and cfg.local_voice == "gemini":
+        yield from stream_gemini_tts_pcm(cfg.gemini_api_key, cfg.gemini_tts_model, cfg.gemini_tts_voice, text)
+    elif cfg.brain_provider == "local" and cfg.local_voice == "elevenlabs":
+        yield from stream_elevenlabs_pcm(cfg.elevenlabs_api_key, cfg.elevenlabs_model, cfg.elevenlabs_voice, text)
+    elif cfg.brain_provider == "local" and cfg.local_voice == "openai":
+        from realtime_agent import stream_openai_tts
+        yield from stream_openai_tts(cfg.openai_api_key, text, cfg.realtime_voice)
+    else:
+        yield from stream_tts_pcm(cfg.api_key, cfg.tts_model, text, cfg.tts_voice)
+
+
+def voice_to_ulaw(cfg, text: str) -> bytes:
+    out = bytearray()
+    resampler = None
+    for rate, chunk in voice_pcm(cfg, text):
+        if resampler is None:
+            resampler = Resampler(rate, 8000)
+        samples = array("h")
+        samples.frombytes(chunk)
+        out += pcm16_to_ulaw(resampler.feed(samples))
+    return bytes(out)
+
+
+# Ways to switch Gemini "thinking" off (faster first word). Newer models take
+# thinkingLevel, older ones thinkingBudget; Google answers a bare 400 for the wrong one.
+_THINKING_OPTIONS = ({"thinkingLevel": "minimal"}, {"thinkingBudget": 0}, None)
+_thinking_choice: dict[str, int] = {}      # model -> index into _THINKING_OPTIONS that worked
+
+
+def stream_gemini(api_key: str, model: str, system: str, contents: list, max_tokens: int = 300):
+    """Yield text deltas from Google's Gemini API (free tier works) via SSE."""
+    def open_stream(option_idx: int):
+        gen = {"maxOutputTokens": max_tokens, "temperature": 0.4}
+        if _THINKING_OPTIONS[option_idx] is not None:
+            gen["thinkingConfig"] = _THINKING_OPTIONS[option_idx]
+        body = {
+            "systemInstruction": {"parts": [{"text": system}]},
+            "contents": contents,
+            "generationConfig": gen,
+        }
+        req = urllib.request.Request(
+            f"{GEMINI_BASE}/models/{model}:streamGenerateContent?alt=sse",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+            method="POST",
+        )
+        return urllib.request.urlopen(req, timeout=60)
+
+    def http_detail(exc: urllib.error.HTTPError) -> str:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            return json.loads(raw)["error"]["message"]
+        except Exception:
+            return raw[:300]
+
+    start = _thinking_choice.get(model, 0)
+    resp = None
+    for idx in range(start, len(_THINKING_OPTIONS)):
+        try:
+            resp = open_stream(idx)
+            _thinking_choice[model] = idx
+            break
+        except urllib.error.HTTPError as exc:
+            detail = http_detail(exc)
+            if exc.code == 400 and idx < len(_THINKING_OPTIONS) - 1:
+                continue                       # try the next thinking setting
+            raise AgentError(f"Gemini {exc.code}: {detail}") from None
+        except urllib.error.URLError as exc:
+            raise AgentError(f"Gemini unreachable: {exc.reason}") from None
+
+    with resp:
+        for raw in resp:
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            try:
+                obj = json.loads(line[5:].strip())
+            except ValueError:
+                continue
+            if "error" in obj:
+                raise AgentError(f"Gemini error: {obj['error'].get('message', obj['error'])}")
+            for cand in obj.get("candidates", []):
+                for part in (cand.get("content") or {}).get("parts", []):
+                    if part.get("text") and not part.get("thought"):
+                        yield part["text"]
+
+
+# ---------------------------------------------------------------------------
+# Agent configuration
+# ---------------------------------------------------------------------------
+
+@dataclass
+class AgentConfig:
+    api_key: str                              # OpenRouter (voice; brain when provider=openrouter)
+    brain_provider: str = "gemini"            # gemini (free key) | openrouter | openai_realtime | local
+    local_url: str = DEFAULT_LOCAL_URL        # own GPU server (gpu_server/ai_server.py)
+    local_token: str = ""
+    local_model: str = DEFAULT_LOCAL_MODEL    # Ollama model name
+    local_voice: str = "fish"                 # fish (OpenRouter) | mms | parler (on the GPU server)
+    local_speaker: str = ""                   # Parler voice description (blank = default)
+    openai_api_key: str = ""
+    elevenlabs_api_key: str = ""
+    elevenlabs_model: str = DEFAULT_ELEVENLABS_MODEL
+    elevenlabs_voice: str = ""                # ElevenLabs voice id
+    gemini_tts_model: str = DEFAULT_GEMINI_TTS_MODEL
+    gemini_tts_voice: str = "Kore"            # Gemini prebuilt voice name
+    realtime_model: str = "gpt-realtime-2.1-mini"
+    realtime_voice: str = "marin"
+    realtime_voice_engine: str = "fish"       # fish (Fish Audio S3 voice) | openai (realtime voice)
+    gemini_api_key: str = ""
+    gemini_model: str = DEFAULT_GEMINI_MODEL
+    llm_model: str = DEFAULT_LLM_MODEL
+    tts_model: str = DEFAULT_TTS_MODEL
+    tts_voice: str = ""
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT
+    knowledge: str = ""
+    greeting: str = DEFAULT_GREETING
+    silence_ms: int = 600          # end-of-turn silence
+    min_speech_ms: int = 250       # ignore blips shorter than this
+    max_utterance_s: int = 20
+    max_call_s: int = 300
+    barge_in: bool = True
+    fillers: bool = True           # say "জি…/হ্যাঁ…" instantly when the caller stops (Fish voice mode)
+    vad_min_rms: int = 450
+    max_history_turns: int = 8
+
+    def full_system_prompt(self, plain: bool = False) -> str:
+        """plain=True: reply text only (the caller's words were already transcribed)."""
+        prompt = self.system_prompt.strip() or DEFAULT_SYSTEM_PROMPT
+        if self.knowledge.strip():
+            prompt += (
+                "\n\nKNOWLEDGE BASE (answer only from this when the question is about the business):\n"
+                + self.knowledge.strip()
+            )
+        if self.greeting.strip():
+            prompt += f"\n\nAt the start of the call you already greeted the caller with: \"{self.greeting.strip()}\""
+        return prompt + (_PLAIN_RULES if plain else _FORMAT_RULES)
+
+    def uses_local_voice(self) -> bool:
+        return self.brain_provider == "local" and self.local_voice in ("kokoro", "mms", "parler")
+
+    def missing_key(self) -> str:
+        """Return an error message if a needed key is missing, else ''."""
+        if self.brain_provider == "openai_realtime":
+            if not self.openai_api_key:
+                return "OpenAI API key is missing. Add it in Settings → AI Agent."
+            if self.realtime_voice_engine == "fish" and not self.api_key:
+                return "OpenRouter API key is missing (needed for the Fish Audio voice). Add it in Settings → AI Agent."
+            return ""
+        if self.brain_provider == "local":
+            if not self.local_url:
+                return "Own GPU server address is missing. Add it in Settings → AI Agent."
+            if self.local_voice == "gemini" and not self.gemini_api_key:
+                return "Gemini API key is missing (needed for the Gemini voice). Add it in Settings."
+            if self.local_voice == "elevenlabs" and not (self.elevenlabs_api_key and self.elevenlabs_voice):
+                return "ElevenLabs API key or voice id is missing. Add them in Settings → AI Agent."
+            if self.local_voice == "openai" and not self.openai_api_key:
+                return "OpenAI API key is missing (needed for the OpenAI voice). Add it in Settings → AI Agent."
+            if self.local_voice == "fish" and not self.api_key:
+                return "OpenRouter API key is missing (needed for the Fish Audio voice). Add it in Settings → AI Agent."
+            return ""
+        if not self.api_key:
+            return "OpenRouter API key is missing (needed for the Fish Audio voice). Add it in Settings → AI Agent."
+        if self.brain_provider == "gemini" and not self.gemini_api_key:
+            return "Free Gemini API key is missing. Get one at aistudio.google.com and add it in Settings → AI Agent."
+        return ""
+
+
+# Common English words as Bangla speech recognition spells them ("what is the" -> "ওয়াট ইজ দ্য").
+_EN_WORDS = set(
+    "ওয়াট হোয়াট ইজ দ্য দ্যা ইউ আই অফ নো ডু ডাজ ডিড ক্যান হাউ হোয়্যার হোয়েন হু হোয়াই ইওর ইয়োর ইউর মাই মি "
+    "প্লিজ থ্যাংক থ্যাংকস থ্যাংকইউ হ্যালো হাই ইয়েস টেল অ্যাবাউট এবাউট ইন অন এন্ড অ্যান্ড দিস দ্যাট ফর উইথ "
+    "ওয়াই দ দা টু ইফ ডোন্ট ইজন্ট ওয়াটস হোয়াটস লাইক নাউ টুডে বিকজ সো বাট অর ইউর "
+    "ওয়ান্ট নিড উইল ওয়াজ বেস্ট লেটেস্ট ক্যাপিটাল গুড বাই গুডবাই সরি ইট দেয়ার আম অ্যাম শুড কুড উড".split())
+
+
+def caller_language(heard: str) -> str:
+    """'en' when the caller mostly spoke English (written in Bangla letters by the recogniser), else 'bn'."""
+    words = re.findall(r"[ঀ-৿]+|[A-Za-z]+", heard)
+    if not words:
+        return "bn"
+    hits = sum(1 for w in words if w in _EN_WORDS or w.isascii())
+    return "en" if hits >= 3 or (hits >= 2 and hits / len(words) >= 0.25) else "bn"
+
+
+def brain_stream(cfg: AgentConfig, history: list, wav: bytes | None = None, text: str | None = None):
+    """Stream the agent's raw answer (HEARD/REPLY format) for this turn.
+
+    history: list of (heard, reply) tuples from earlier turns.
+    Either `wav` (caller audio) or `text` (typed test question) is the new turn.
+    """
+    if cfg.brain_provider == "local":
+        heard = text if text is not None else local_stt(cfg, wav or b"")
+        if not heard.strip():
+            yield "REPLY: \nHEARD: "
+            return
+        msgs = [{"role": "system", "content": cfg.full_system_prompt(plain=True)}]
+        for h, r in history:
+            msgs.append({"role": "user", "content": h})
+            msgs.append({"role": "assistant", "content": r})
+        note = ("(Reply ONLY in English, in English letters.)" if caller_language(heard) == "en"
+                else "(Reply ONLY in Bangla; write any English word in Bangla letters.)")
+        msgs.append({"role": "user", "content": f"{heard}\n\n{note}"})
+        yield "REPLY: "
+        for delta in local_chat_stream(cfg, msgs):
+            yield delta.replace("HEARD:", "")
+        yield "\nHEARD: " + heard
+        return
+    system = cfg.full_system_prompt()
+    if cfg.brain_provider == "gemini":
+        contents = []
+        for heard, reply in history:
+            contents.append({"role": "user", "parts": [{"text": f"(caller said) {heard}"}]})
+            contents.append({"role": "model", "parts": [{"text": reply}]})
+        if wav is not None:
+            parts = [{"text": "Caller audio for this turn:"},
+                     {"inline_data": {"mime_type": "audio/wav", "data": base64.b64encode(wav).decode("ascii")}}]
+        else:
+            parts = [{"text": f"(caller said) {text}"}]
+        contents.append({"role": "user", "parts": parts})
+        yield from stream_gemini(cfg.gemini_api_key, cfg.gemini_model, system, contents)
+        return
+
+    msgs: list = [{"role": "system", "content": system}]
+    for heard, reply in history:
+        msgs.append({"role": "user", "content": f"(caller said) {heard}"})
+        msgs.append({"role": "assistant", "content": reply})
+    if wav is not None:
+        msgs.append({"role": "user", "content": [
+            {"type": "text", "text": "Caller audio for this turn:"},
+            {"type": "input_audio", "input_audio": {"data": base64.b64encode(wav).decode("ascii"), "format": "wav"}},
+        ]})
+    else:
+        msgs.append({"role": "user", "content": f"(caller said) {text}"})
+    yield from stream_chat(cfg.api_key, cfg.llm_model, msgs)
+
+
+def _voice_key(cfg) -> str:
+    """Identifies the voice, so cached greeting/filler clips are remade when it changes."""
+    if cfg.uses_local_voice():
+        return f"local:{cfg.local_voice}:{cfg.local_speaker}"
+    if cfg.brain_provider == "local" and cfg.local_voice == "gemini":
+        return f"gemini:{cfg.gemini_tts_model}:{cfg.gemini_tts_voice}"
+    if cfg.brain_provider == "local" and cfg.local_voice == "elevenlabs":
+        return f"elevenlabs:{cfg.elevenlabs_model}:{cfg.elevenlabs_voice}"
+    if cfg.brain_provider == "local" and cfg.local_voice == "openai":
+        return f"openai:{cfg.realtime_voice}"
+    return f"{cfg.tts_model}|{cfg.tts_voice}"
+
+
+def greeting_cache_path(cfg: AgentConfig):
+    voice = _voice_key(cfg)
+    key = hashlib.sha1(f"{voice}|{cfg.greeting}".encode("utf-8")).hexdigest()[:16]
+    return SOUNDS_DIR / f"ai-greet-{key}.ulaw"
+
+
+# ---------------------------------------------------------------------------
+# Live agent session (one per call)
+# ---------------------------------------------------------------------------
+
+_SENTENCE_END = re.compile(r"([।!?\.]+)(\s|$)|\n")
+_FIRST_CHUNK_END = re.compile(r"[,，;]\s")
+
+
+@dataclass
+class _Turn:
+    heard: str = ""
+    reply: str = ""
+
+
+class AgentSession:
+    """Runs the conversation on an answered IvrCall's RTP socket."""
+
+    FRAME = 160  # 20 ms of 8 kHz audio
+
+    def __init__(self, cfg: AgentConfig):
+        self.cfg = cfg
+        self.history: list[_Turn] = []
+        self._out = bytearray()              # mu-law waiting to be sent
+        self._out_lock = threading.Lock()
+        self._speaking_gen = 0               # bumps on barge-in to cancel in-flight TTS
+        self._greeting_ulaw: bytes | None = None
+        self._greeting_thread: threading.Thread | None = None
+        self._first_audio_at = 0.0
+        self._end_requested = False
+        self._reply_busy = threading.Event()
+        self._busy_gen = -1
+        self.frames_played = 0               # agent audio frames actually sent to the caller
+        self._audio_started_gen = -1         # last reply generation that actually produced sound
+        self._last_turn_samples: array | None = None
+        self._last_turn_gen = -2
+        self._last_turn_end = 0.0
+        self._turn_fillers: list[bytes] = []   # "জি…/হ্যাঁ…" clips said the instant the caller stops
+        self._last_turn_filler = -1
+
+    # -- greeting is prepared while the phone rings -------------------------
+    def prepare(self) -> None:
+        def work():
+            try:
+                ensure_dirs()
+                path = greeting_cache_path(self.cfg)
+                if path.exists() and path.stat().st_size > 0:
+                    self._greeting_ulaw = path.read_bytes()
+                    return
+                data = voice_to_ulaw(self.cfg, self.cfg.greeting)
+                if data:
+                    path.write_bytes(data)
+                    self._greeting_ulaw = data
+            except Exception:
+                self._greeting_ulaw = None
+        if self.cfg.greeting.strip():
+            self._greeting_thread = threading.Thread(target=work, daemon=True)
+            self._greeting_thread.start()
+        if self.cfg.fillers and self.cfg.brain_provider == "local":
+            threading.Thread(target=self._prepare_turn_fillers, daemon=True).start()
+
+    def _prepare_turn_fillers(self) -> None:
+        """Short filler clips in the agent's own voice (cached on disk)."""
+        from realtime_agent import FILLER_WORDS, trim_silence
+        ensure_dirs()
+        voice = _voice_key(self.cfg)
+        clips = []
+        for word in FILLER_WORDS:
+            path = SOUNDS_DIR / f"ai-filler-{hashlib.sha1(f'{voice}|{word}'.encode('utf-8')).hexdigest()[:16]}.ulaw"
+            try:
+                if path.exists() and path.stat().st_size > 0:
+                    clips.append(path.read_bytes())
+                    continue
+                data = trim_silence(voice_to_ulaw(self.cfg, word))
+                if data and len(data) < 8000 * 2:
+                    path.write_bytes(data)
+                    clips.append(data)
+            except Exception:
+                continue
+        self._turn_fillers = clips
+
+    def _say_turn_filler(self, gen: int) -> None:
+        if not self._turn_fillers:
+            return
+        import random
+        choices = [i for i in range(len(self._turn_fillers)) if i != self._last_turn_filler] or [0]
+        i = random.choice(choices)
+        self._last_turn_filler = i
+        with self._out_lock:                   # not counted as "the AI answered" (keeps turn merging)
+            if gen == self._speaking_gen:
+                self._out += self._turn_fillers[i]
+
+    # -- output queue --------------------------------------------------------
+    def _enqueue(self, ulaw: bytes, gen: int) -> None:
+        with self._out_lock:
+            if gen != self._speaking_gen:
+                return
+            if not self._first_audio_at and ulaw:
+                self._first_audio_at = time.monotonic()
+            if ulaw:
+                self._audio_started_gen = gen
+            self._out += ulaw
+
+    def _rtp_sender(self, call, remote_ip: str, remote_port: int, stop: threading.Event) -> None:
+        """Send one RTP packet every 20 ms (silence when idle keeps NAT + jitter buffers happy)."""
+        next_t = time.monotonic()
+        marker = True
+        while not stop.is_set():
+            frame = self._take_frame()
+            if frame is None:
+                frame = b"\xff" * self.FRAME
+                marker = True
+            else:
+                self.frames_played += 1
+            pt_byte = (0x80 if marker else 0x00)
+            marker = False
+            pkt = struct.pack("!BBHII", 0x80, pt_byte, call._rtp_seq, call._rtp_ts, call._rtp_ssrc) + frame
+            try:
+                call.rtp.sendto(pkt, (remote_ip, remote_port))
+            except OSError:
+                pass
+            call._rtp_seq = (call._rtp_seq + 1) & 0xFFFF
+            call._rtp_ts = (call._rtp_ts + self.FRAME) & 0xFFFFFFFF
+            next_t += 0.02
+            delay = next_t - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            else:
+                next_t = time.monotonic()
+
+    def _take_frame(self) -> bytes | None:
+        with self._out_lock:
+            if not self._out:
+                return None
+            frame = bytes(self._out[: self.FRAME])
+            del self._out[: self.FRAME]
+        return frame.ljust(self.FRAME, b"\xff")
+
+    def _is_speaking(self) -> bool:
+        with self._out_lock:
+            return bool(self._out)
+
+    def _stop_speaking(self) -> None:
+        with self._out_lock:
+            self._out.clear()
+            self._speaking_gen += 1
+
+    # -- reply pipeline (runs in a worker thread per turn) ------------------
+    def _speak_text(self, text: str, gen: int) -> None:
+        text = text.replace("[END]", "").strip()
+        if not text:
+            return
+        resampler = None
+        for rate, chunk in voice_pcm(self.cfg, text):
+            if gen != self._speaking_gen:
+                return
+            if resampler is None:
+                resampler = Resampler(rate, 8000)
+            samples = array("h")
+            samples.frombytes(chunk)
+            self._enqueue(pcm16_to_ulaw(resampler.feed(samples)), gen)
+
+    def _reply_worker(self, wav: bytes, turn_end_at: float, gen: int, call) -> None:
+        turn = _Turn()
+        try:
+            self._first_audio_at = 0.0
+            raw = ""
+            spoken_upto = 0          # index into reply text already sent to TTS
+            sentences: "queue.Queue[str | None]" = queue.Queue()
+
+            def tts_loop():
+                while True:
+                    s = sentences.get()
+                    if s is None:
+                        return
+                    try:
+                        self._speak_text(s, gen)
+                    except Exception as exc:
+                        call._emit("ai_error", detail=f"TTS: {exc}")
+
+            tts_thread = threading.Thread(target=tts_loop, daemon=True)
+            tts_thread.start()
+
+            def reply_text(txt: str) -> str:
+                return split_answer(txt)[1]
+
+            history = [(t.heard, t.reply) for t in self.history[-self.cfg.max_history_turns:]]
+            for delta in brain_stream(self.cfg, history, wav=wav):
+                if gen != self._speaking_gen:
+                    break
+                raw += delta
+                rep = reply_text(raw)
+                pending = rep[spoken_upto:]
+                # Send every complete sentence to TTS immediately; for the very first
+                # chunk a comma is enough, so the caller hears something sooner.
+                while True:
+                    m = _SENTENCE_END.search(pending)
+                    if spoken_upto == 0:
+                        c = _FIRST_CHUNK_END.search(pending)
+                        if c and c.end() >= 8 and (not m or c.end() < m.end()):
+                            m = c
+                    if not m:
+                        break
+                    sentence = pending[: m.end()].strip()
+                    spoken_upto += m.end()
+                    pending = rep[spoken_upto:]
+                    if sentence:
+                        sentences.put(sentence)
+            if gen != self._speaking_gen:
+                sentences.put(None)          # superseded by a newer caller turn
+                return
+            rep = reply_text(raw)
+            tail = rep[spoken_upto:].strip()
+            if tail and gen == self._speaking_gen:
+                sentences.put(tail)
+            sentences.put(None)
+
+            turn.heard = split_answer(raw)[0]
+            turn.reply = rep.replace("[END]", "").strip()
+            if "[END]" in raw:
+                self._end_requested = True
+
+            tts_thread.join(timeout=60)
+            if turn.reply or turn.heard:
+                self.history.append(turn)
+            latency = int(((self._first_audio_at or time.monotonic()) - turn_end_at) * 1000)
+            call._emit("ai_heard", detail=turn.heard or "(nothing)")
+            call._emit("ai_reply", detail=turn.reply or "(silent)", response_ms=latency if turn.reply else 0)
+        except Exception as exc:
+            call._emit("ai_error", detail=str(exc))
+        finally:
+            if self._busy_gen == gen:
+                self._reply_busy.clear()
+
+    # -- main loop -----------------------------------------------------------
+    def run(self, call, remote_ip: str, remote_port: int, result) -> None:
+        cfg = self.cfg
+        stop = threading.Event()
+
+        send_thread = threading.Thread(target=self._rtp_sender, args=(call, remote_ip, remote_port, stop), daemon=True)
+        send_thread.start()
+
+        # Greeting (prepared while ringing; wait briefly if still generating).
+        if self._greeting_thread is not None:
+            self._greeting_thread.join(timeout=8)
+        if self._greeting_ulaw:
+            self._enqueue(self._greeting_ulaw, self._speaking_gen)
+            call._emit("ai_reply", detail=cfg.greeting, response_ms=0)
+        elif cfg.greeting.strip():
+            call._emit("ai_error", detail="greeting TTS failed; listening anyway")
+
+        started = time.monotonic()
+        noise_floor = 200.0
+        speech = array("h")
+        in_speech = False
+        voiced_ms = 0
+        silence_ms = 0
+        barge_ms = 0
+        pre_roll: list[array] = []
+
+        try:
+            while not call.cancel_requested:
+                if time.monotonic() - started > cfg.max_call_s:
+                    call._emit("ai_end", detail="max AI call duration reached")
+                    break
+                if self._end_requested and not self._reply_busy.is_set() and not self._is_speaking():
+                    time.sleep(0.4)
+                    call._emit("completed", detail="agent ended the conversation")
+                    result.reached_terminal = True
+                    break
+
+                got_packet = False
+                for _ in range(32):
+                    try:
+                        data, _addr = call.rtp.recvfrom(2048)
+                    except (BlockingIOError, OSError):
+                        break
+                    got_packet = True
+                    if len(data) < 12:
+                        continue
+                    pt = data[1] & 0x7F
+                    cc = data[0] & 0x0F
+                    payload = data[12 + 4 * cc:]
+                    if pt not in (0, 8) or not payload:
+                        continue
+                    if call.record:
+                        call._recording.extend(payload if pt == 0 else pcm16_to_ulaw(decode_g711(payload, 8)))
+                    samples = decode_g711(payload, pt)
+                    frame_ms = max(1, len(samples) // 8)
+                    level = _rms(samples)
+                    threshold = max(cfg.vad_min_rms, noise_floor * 3.0)
+                    voiced = level > threshold
+                    if not voiced and not in_speech:
+                        noise_floor = 0.95 * noise_floor + 0.05 * level
+
+                    agent_talking = self._is_speaking() or self._reply_busy.is_set()
+
+                    if agent_talking and not cfg.barge_in:
+                        continue
+
+                    if voiced:
+                        if agent_talking:
+                            barge_ms += frame_ms
+                            pre_roll.append(samples)
+                            pre_roll = pre_roll[-20:]
+                            # While audio plays, demand 300 ms (avoid reacting to echo/noise);
+                            # while the AI is still thinking, react almost at once.
+                            needed = 300 if self._is_speaking() else 80
+                            if barge_ms >= needed:
+                                self._stop_speaking()
+                                self._busy_gen = -1          # the cancelled reply no longer counts
+                                self._reply_busy.clear()
+                                call._emit("ai_barge_in", detail="caller interrupted")
+                                in_speech = True
+                                speech = array("h")
+                                for p in pre_roll:
+                                    speech.extend(p)
+                                voiced_ms, silence_ms, barge_ms = barge_ms, 0, 0
+                                pre_roll = []
+                            continue
+                        if not in_speech:
+                            in_speech = True
+                            speech = array("h")
+                            for p in pre_roll[-10:]:   # keep ~200 ms before onset
+                                speech.extend(p)
+                            voiced_ms, silence_ms = 0, 0
+                        speech.extend(samples)
+                        voiced_ms += frame_ms
+                        silence_ms = 0
+                    else:
+                        barge_ms = max(0, barge_ms - frame_ms // 2)   # short dips between words don't reset
+                        if in_speech:
+                            speech.extend(samples)
+                            silence_ms += frame_ms
+                        else:
+                            pre_roll.append(samples)
+                            pre_roll = pre_roll[-10:]
+
+                    too_long = in_speech and len(speech) >= cfg.max_utterance_s * 8000
+                    if in_speech and (silence_ms >= cfg.silence_ms or too_long):
+                        in_speech = False
+                        if voiced_ms >= cfg.min_speech_ms:
+                            turn_end = time.monotonic()
+                            # Caller paused mid-sentence and went on before the AI said anything:
+                            # treat both parts as one question.
+                            if (self._last_turn_samples is not None
+                                    and self._audio_started_gen != self._last_turn_gen
+                                    and turn_end - self._last_turn_end < 8):
+                                merged = array("h", self._last_turn_samples)
+                                merged.extend(speech)
+                                speech = merged
+                            wav = pcm8k_to_wav(speech)
+                            self._stop_speaking()       # never talk over a new turn
+                            gen = self._speaking_gen
+                            self._last_turn_samples = speech
+                            self._last_turn_gen = gen
+                            self._last_turn_end = turn_end
+                            self._busy_gen = gen
+                            self._reply_busy.set()
+                            if cfg.fillers and cfg.brain_provider == "local":
+                                self._say_turn_filler(gen)
+                            threading.Thread(
+                                target=self._reply_worker, args=(wav, turn_end, gen, call), daemon=True
+                            ).start()
+                        speech = array("h")
+                        voiced_ms = silence_ms = 0
+
+                call._poll_sip_bye()
+                if not got_packet:
+                    time.sleep(0.01)
+        finally:
+            # let the last words finish (max 15 s) unless the caller hung up
+            deadline = time.monotonic() + 15
+            while (not call.cancel_requested and time.monotonic() < deadline
+                   and (self._is_speaking() or self._reply_busy.is_set())):
+                call._poll_sip_bye()
+                time.sleep(0.05)
+            stop.set()
+            send_thread.join(timeout=1)
+            result.last_node_id = None
+
+
+# ---------------------------------------------------------------------------
+# Text-only test (Settings page): what would the agent answer?
+# ---------------------------------------------------------------------------
+
+def test_reply(cfg: AgentConfig, user_text: str) -> tuple[str, int]:
+    t0 = time.monotonic()
+    text = "".join(brain_stream(cfg, [], text=user_text))
+    reply = split_answer(text)[1].replace("[END]", "").strip()
+    return reply, int((time.monotonic() - t0) * 1000)

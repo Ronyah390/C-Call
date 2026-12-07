@@ -21,3 +21,9 @@ instance/
 
 .DS_Store
 Thumbs.db
+
+# API keys saved as files (never commit these)
+*-api.json
+*api-key*
+*.key
+*.pem

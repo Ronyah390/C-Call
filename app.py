@@ -620,6 +620,10 @@ def send_call():
         name = request.form.get("name", "").strip()
         call_mode = request.form.get("call_mode", "ivr")
         flow_id_raw = request.form.get("flow_id")
+        if request.form.get("ai_agent"):
+            call_id = call_runner.start_ai_call(number, name=name)
+            flash(f"AI agent call queued to {mask_number(number)}.", "success")
+            return redirect(url_for("call_detail", call_id=call_id))
         if call_mode == "ivr" and flow_id_raw:
             flow_id = int(flow_id_raw)
             call_id = call_runner.start_call(number, flow_id, name=name)
@@ -718,7 +722,7 @@ def _call_json(call_id: int) -> dict | None:
         "id": call["id"],
         "number": mask_number(call["number"]),
         "contact_name": call["contact_name"],
-        "flow_name": call["flow_name"] or ("One-way Call" if call["call_type"] == "direct" else "—"),
+        "flow_name": call["flow_name"] or {"direct": "One-way Call", "ai": "AI Agent"}.get(call["call_type"], "—"),
         "status": call["status"],
         "live": call["status"] not in _TERMINAL,
         "sip_final_status": call["sip_final_status"],
@@ -754,7 +758,7 @@ def api_active():
             "live": r["status"] not in _TERMINAL,
             "digits_pressed": r["digits_pressed"],
             "talk_seconds": r["talk_seconds"],
-            "flow_name": r["flow_name"] or ("One-way Call" if r["call_type"] == "direct" else "—"),
+            "flow_name": r["flow_name"] or {"direct": "One-way Call", "ai": "AI Agent"}.get(r["call_type"], "—"),
         })
     return jsonify({"calls": out})
 
@@ -1071,6 +1075,23 @@ def settings():
             if request.form.get("GEMINI_API_KEY"):
                 db.set_setting("GEMINI_API_KEY", request.form.get("GEMINI_API_KEY"))
 
+            # AI agent
+            for key in AI_SETTING_KEYS:
+                db.set_setting(key, request.form.get(key, "").strip())
+            db.set_setting("AI_BARGE_IN", "1" if request.form.get("AI_BARGE_IN") else "0")
+            db.set_setting("AI_FILLERS", "1" if request.form.get("AI_FILLERS") else "0")
+            db.set_setting("AI_GREETING_ON", "1" if request.form.get("AI_GREETING_ON") else "0")
+            if request.form.get("AI_OPENAI_API_KEY"):
+                db.set_setting("OPENAI_API_KEY", request.form.get("AI_OPENAI_API_KEY").strip())
+            if request.form.get("AI_GEMINI_API_KEY"):
+                db.set_setting("GEMINI_API_KEY", request.form.get("AI_GEMINI_API_KEY").strip())
+            if request.form.get("ELEVENLABS_API_KEY"):
+                db.set_setting("ELEVENLABS_API_KEY", request.form.get("ELEVENLABS_API_KEY").strip())
+            if request.form.get("AI_LOCAL_TOKEN"):
+                db.set_setting("AI_LOCAL_TOKEN", request.form.get("AI_LOCAL_TOKEN").strip())
+            if request.form.get("OPENROUTER_API_KEY"):
+                db.set_setting("OPENROUTER_API_KEY", request.form.get("OPENROUTER_API_KEY").strip())
+
             flash("Settings saved successfully.", "success")
         except Exception as exc:
             flash(str(exc), "error")
@@ -1101,6 +1122,8 @@ def settings():
         el_key_set=el_key_set,
         gemini_key_set=gemini_key_set,
         gemini_voices=GEMINI_VOICES,
+        ai=_ai_form_values(),
+        realtime_voices=__import__("realtime_agent").REALTIME_VOICES,
         sip_ready=call_runner.sip_ready(),
     )
 
@@ -1108,6 +1131,79 @@ def settings():
 # ---------------------------------------------------------------------------
 # CDR import
 # ---------------------------------------------------------------------------
+
+AI_SETTING_KEYS = ("AI_BRAIN_PROVIDER", "AI_GEMINI_MODEL", "AI_REALTIME_MODEL", "AI_REALTIME_VOICE", "AI_REALTIME_VOICE_ENGINE", "AI_LLM_MODEL", "AI_TTS_MODEL", "AI_TTS_VOICE", "AI_GREETING",
+                   "AI_SYSTEM_PROMPT", "AI_KNOWLEDGE", "AI_SILENCE_MS", "AI_MAX_CALL_SECONDS",
+                   "AI_LOCAL_URL", "AI_LOCAL_MODEL", "AI_LOCAL_VOICE", "AI_ELEVENLABS_MODEL", "AI_ELEVENLABS_VOICE",
+                   "AI_GEMINI_TTS_MODEL", "AI_GEMINI_TTS_VOICE")
+
+
+def _ai_form_values() -> dict:
+    cfg = call_runner.ai_agent_config()
+    return {
+        "key_set": bool(cfg.api_key), "gemini_key_set": bool(cfg.gemini_api_key),
+        "openai_key_set": bool(cfg.openai_api_key),
+        "AI_REALTIME_MODEL": cfg.realtime_model, "AI_REALTIME_VOICE": cfg.realtime_voice,
+        "AI_REALTIME_VOICE_ENGINE": cfg.realtime_voice_engine,
+        "AI_BRAIN_PROVIDER": cfg.brain_provider, "AI_GEMINI_MODEL": cfg.gemini_model,
+        "AI_LLM_MODEL": cfg.llm_model, "AI_TTS_MODEL": cfg.tts_model, "AI_TTS_VOICE": cfg.tts_voice,
+        "AI_GREETING": cfg.greeting or db.get_setting("AI_GREETING", ""),
+        "AI_GREETING_ON": db.get_setting("AI_GREETING_ON", "1") != "0", "AI_SYSTEM_PROMPT": cfg.system_prompt, "AI_KNOWLEDGE": cfg.knowledge,
+        "AI_SILENCE_MS": cfg.silence_ms, "AI_MAX_CALL_SECONDS": cfg.max_call_s, "AI_BARGE_IN": cfg.barge_in,
+        "AI_FILLERS": cfg.fillers,
+        "AI_LOCAL_URL": cfg.local_url, "AI_LOCAL_MODEL": cfg.local_model, "AI_LOCAL_VOICE": cfg.local_voice,
+        "local_token_set": bool(cfg.local_token),
+        "elevenlabs_key_set": bool(cfg.elevenlabs_api_key),
+        "AI_ELEVENLABS_MODEL": cfg.elevenlabs_model, "AI_ELEVENLABS_VOICE": cfg.elevenlabs_voice,
+        "AI_GEMINI_TTS_MODEL": cfg.gemini_tts_model, "AI_GEMINI_TTS_VOICE": cfg.gemini_tts_voice,
+    }
+
+
+@app.route("/api/ai/test-voice", methods=["POST"])
+def api_ai_test_voice():
+    import ai_agent
+    cfg = call_runner.ai_agent_config()
+    text = _req_param("text") or cfg.greeting
+    if cfg.uses_local_voice() or (cfg.brain_provider == "local" and cfg.local_voice in ("elevenlabs", "gemini")):
+        try:
+            pcm, rate = bytearray(), 16000
+            for rate, chunk in ai_agent.voice_pcm(cfg, text):
+                pcm += chunk
+        except Exception as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 502
+        import io, wave
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(bytes(pcm))
+        return Response(buf.getvalue(), mimetype="audio/wav")
+    if not cfg.api_key:
+        return jsonify({"ok": False, "error": "OpenRouter API key is missing."}), 400
+    try:
+        mp3 = ai_agent.tts_to_mp3(cfg.api_key, cfg.tts_model, text, cfg.tts_voice)
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 502
+    return Response(mp3, mimetype="audio/mpeg")
+
+
+@app.route("/api/ai/test-reply", methods=["POST"])
+def api_ai_test_reply():
+    import ai_agent
+    cfg = call_runner.ai_agent_config()
+    if cfg.missing_key():
+        return jsonify({"ok": False, "error": cfg.missing_key()}), 400
+    question = _req_param("text")
+    if not question:
+        return jsonify({"ok": False, "error": "Type a question first."}), 400
+    try:
+        if cfg.brain_provider == "openai_realtime":
+            from realtime_agent import realtime_test_reply
+            reply, ms = realtime_test_reply(cfg, question)
+        else:
+            reply, ms = ai_agent.test_reply(cfg, question)
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 502
+    return jsonify({"ok": True, "reply": reply, "ms": ms})
+
 
 @app.route("/cdr/import", methods=["POST"])
 def import_cdr():

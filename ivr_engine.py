@@ -105,6 +105,10 @@ def _parse_telephone_event_pt(reply: str, default: int = 101) -> int:
     return int(match.group(1)) if match else default
 
 
+# SIP_BIND_IP: send all SIP/RTP from this local address (e.g. a WireGuard tunnel to a BDIX VPS).
+BIND_IP = os.environ.get("SIP_BIND_IP", "").strip() or "0.0.0.0"
+
+
 # --- flow data structures --------------------------------------------------
 
 @dataclass
@@ -176,9 +180,11 @@ class IvrCall:
     def __init__(self, target: str, flow: Flow, sip: dict[str, str],
                  on_event: EventSink, *, record: bool = True,
                  max_call_seconds: int | None = None,
-                 invite_timeout: int | None = None):
+                 invite_timeout: int | None = None,
+                 agent=None):
         self.target = target
         self.flow = flow
+        self.agent = agent              # ai_agent.AgentSession for AI calls
         self.on_event = on_event
         self.record = record
         self.server = sip["SIP_DOMAIN"]
@@ -195,13 +201,13 @@ class IvrCall:
 
         self.local_ip = self._local_ip()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.bind(("0.0.0.0", 0))
+        self.sock.bind((BIND_IP, 0))
         self.local_port = self.sock.getsockname()[1]
         self.sock.settimeout(1)
 
         # Symmetric RTP: one socket for send + receive.
         self.rtp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.rtp.bind(("0.0.0.0", 0))
+        self.rtp.bind((BIND_IP, 0))
         self.rtp_port = self.rtp.getsockname()[1]
         self.rtp.setblocking(False)
 
@@ -225,6 +231,8 @@ class IvrCall:
     # --- low level ---------------------------------------------------------
 
     def _local_ip(self) -> str:
+        if BIND_IP != "0.0.0.0":
+            return BIND_IP
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             s.connect((self.server, self.port))
@@ -458,7 +466,7 @@ class IvrCall:
             raise RuntimeError("transfer target is missing")
 
         rtp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        rtp.bind(("0.0.0.0", 0))
+        rtp.bind((BIND_IP, 0))
         rtp_port = rtp.getsockname()[1]
         rtp.setblocking(False)
 
@@ -900,6 +908,8 @@ class IvrCall:
         started = time.monotonic()
         ring_start = started
         try:
+            if self.agent is not None:
+                self.agent.prepare()    # generate the greeting while the phone rings
             self._register()
             cseq = 1
             message = self._invite_message(cseq)
@@ -984,7 +994,10 @@ class IvrCall:
                         self.rtp.setblocking(False)
                     except Exception:
                         pass
-                self._run_flow(remote_ip, remote_port, result)
+                if self.agent is not None:
+                    self.agent.run(self, remote_ip, remote_port, result)
+                else:
+                    self._run_flow(remote_ip, remote_port, result)
                 result.status = "canceled" if self.cancel_requested else "completed"
                 if self._transfer_target and not self.cancel_requested:
                     cseq += 1

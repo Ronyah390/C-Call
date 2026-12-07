@@ -18,6 +18,10 @@
       <i class="ti ti-microphone"></i> TTS Providers
     </button>
     <div class="snav-divider"></div>
+    <button class="snav-item" type="button" data-section="ai-settings">
+      <i class="ti ti-robot"></i> AI Agent
+    </button>
+    <div class="snav-divider"></div>
     <button class="snav-item" type="button" data-section="cdr-settings">
       <i class="ti ti-file-analytics"></i> CDR Provider
     </button>
@@ -194,6 +198,185 @@
         </div>
       </section>
 
+      <!-- ── AI Agent Card ─────────────────────────────────────── -->
+      <section class="card sc-card" id="ai-settings" style="display:none;">
+        <div class="sc-header">
+          <div class="sc-icon"><i class="ti ti-robot"></i></div>
+          <div>
+            <div class="sc-title">AI Voice Agent (OpenRouter)</div>
+            <div class="sc-sub">Caller audio → AI model (hears + replies) → Fish Audio voice → caller, streamed sentence by sentence.</div>
+          </div>
+        </div>
+        <div class="sc-body">
+          <div class="form-group fg">
+            <label class="form-label">Ears + brain (hears the caller and writes the reply)</label>
+            <select class="form-select" name="AI_BRAIN_PROVIDER" id="ai-brain-provider">
+              <option value="openai_realtime" {{ 'selected' if ai.AI_BRAIN_PROVIDER == 'openai_realtime' }}>OpenAI Realtime — speech-to-speech, fastest (paid)</option>
+              <option value="gemini" {{ 'selected' if ai.AI_BRAIN_PROVIDER == 'gemini' }}>Google Gemini — free API key + Fish voice</option>
+              <option value="openrouter" {{ 'selected' if ai.AI_BRAIN_PROVIDER == 'openrouter' }}>OpenRouter — needs at least $0.50 credit for audio</option>
+              <option value="local" {{ 'selected' if ai.AI_BRAIN_PROVIDER == 'local' }}>Own GPU server — Hishab hearing + Nemotron E4B brain (local, fastest)</option>
+            </select>
+          </div>
+          <div class="form-row js-ai-local">
+            <div class="form-group fg">
+              <label class="form-label">GPU server address</label>
+              <input class="form-input" name="AI_LOCAL_URL" value="{{ ai.AI_LOCAL_URL }}" placeholder="http://127.0.0.1:8100">
+              <div class="field-note"><i class="ti ti-info-circle"></i> Runs gpu_server/ai_server.py. Same machine: http://127.0.0.1:8100</div>
+            </div>
+            <div class="form-group fg">
+              <label class="form-label">Brain model (Ollama)</label>
+              <input class="form-input" name="AI_LOCAL_MODEL" value="{{ ai.AI_LOCAL_MODEL }}" placeholder="hf.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB">
+              <div class="field-note">Nemotron Bolt E4B = fast (~0.1 s), best rule-following in tests · needs ~4.4 GB VRAM</div>
+            </div>
+            <div class="form-group fg">
+              <label class="form-label">Who speaks the replies</label>
+              <select class="form-select" name="AI_LOCAL_VOICE" id="ai-local-voice">
+                <option value="gemini" {{ 'selected' if ai.AI_LOCAL_VOICE == 'gemini' }}>Gemini TTS — Bangla + English, ~0.7 s, uses the Gemini API key</option>
+                <option value="elevenlabs" {{ 'selected' if ai.AI_LOCAL_VOICE == 'elevenlabs' }}>ElevenLabs — natural Bangla + English, ~0.15 s, paid</option>
+                <option value="fish" {{ 'selected' if ai.AI_LOCAL_VOICE == 'fish' }}>Fish Audio S3 (OpenRouter) — best Bangla voice</option>
+                <option value="openai" {{ 'selected' if ai.AI_LOCAL_VOICE == 'openai' }}>OpenAI voice (gpt-4o-mini-tts) — good, paid</option>
+                <option value="kokoro" {{ 'selected' if ai.AI_LOCAL_VOICE == 'kokoro' }}>Kokoro-82M (on GPU) — clear English, accented Bangla</option>
+                <option value="parler" {{ 'selected' if ai.AI_LOCAL_VOICE == 'parler' }}>Indic Parler (on GPU) — natural, local</option>
+                <option value="mms" {{ 'selected' if ai.AI_LOCAL_VOICE == 'mms' }}>MMS Bangla (on GPU) — fastest, robotic</option>
+              </select>
+            </div>
+            <div class="form-group fg">
+              <label class="form-label">GPU server token (optional)</label>
+              <input class="form-input" type="password" name="AI_LOCAL_TOKEN"
+                     placeholder="{{ '••••••••  (saved — leave blank to keep)' if ai.local_token_set else 'only if AI_SERVER_TOKEN is set' }}">
+            </div>
+          </div>
+          <div class="form-row js-ai-local js-ai-eleven">
+            <div class="form-group fg">
+              <label class="form-label">ElevenLabs API key</label>
+              <input class="form-input" type="password" name="ELEVENLABS_API_KEY"
+                     placeholder="{{ '••••••••  (saved — leave blank to keep)' if ai.elevenlabs_key_set else 'sk_...' }}">
+            </div>
+            <div class="form-group fg">
+              <label class="form-label">ElevenLabs voice id</label>
+              <input class="form-input" name="AI_ELEVENLABS_VOICE" value="{{ ai.AI_ELEVENLABS_VOICE }}" placeholder="voice id from ElevenLabs → Voices">
+            </div>
+            <div class="form-group fg">
+              <label class="form-label">ElevenLabs model</label>
+              <input class="form-input" name="AI_ELEVENLABS_MODEL" value="{{ ai.AI_ELEVENLABS_MODEL }}" placeholder="eleven_v4_turbo">
+              <div class="field-note">eleven_v4_turbo / eleven_v3_conversational speak Bangla · eleven_flash_v2_5 is English-only</div>
+            </div>
+          </div>
+          <div class="form-row js-ai-local js-ai-gemtts">
+            <div class="form-group fg">
+              <label class="form-label">Gemini voice model</label>
+              <input class="form-input" name="AI_GEMINI_TTS_MODEL" value="{{ ai.AI_GEMINI_TTS_MODEL }}" placeholder="gemini-3.8-flash-tts">
+              <div class="field-note">Uses the Gemini API key saved in Settings.</div>
+            </div>
+            <div class="form-group fg">
+              <label class="form-label">Gemini voice name</label>
+              <input class="form-input" name="AI_GEMINI_TTS_VOICE" value="{{ ai.AI_GEMINI_TTS_VOICE }}" placeholder="Kore">
+            </div>
+          </div>
+          <div class="form-row js-ai-realtime">
+            <div class="form-group fg">
+              <label class="form-label">OpenAI API Key</label>
+              <input class="form-input" type="password" name="AI_OPENAI_API_KEY"
+                     placeholder="{{ '••••••••  (saved — leave blank to keep)' if ai.openai_key_set else 'sk-…' }}">
+            </div>
+            <div class="form-group fg">
+              <label class="form-label">Realtime model</label>
+              <input class="form-input" name="AI_REALTIME_MODEL" value="{{ ai.AI_REALTIME_MODEL }}">
+            </div>
+            <div class="form-group fg">
+              <label class="form-label">Who speaks the replies</label>
+              <select class="form-select" name="AI_REALTIME_VOICE_ENGINE" id="ai-voice-engine">
+                <option value="fish" {{ 'selected' if ai.AI_REALTIME_VOICE_ENGINE == 'fish' }}>Fish Audio S3 — best Bangla voice</option>
+                <option value="openai" {{ 'selected' if ai.AI_REALTIME_VOICE_ENGINE == 'openai' }}>OpenAI realtime voice — fastest</option>
+              </select>
+            </div>
+            <div class="form-group fg">
+              <label class="form-label">OpenAI voice (or Fish fallback voice)</label>
+              <select class="form-select" name="AI_REALTIME_VOICE">
+                {% for v in realtime_voices %}<option value="{{ v }}" {{ 'selected' if ai.AI_REALTIME_VOICE == v }}>{{ v }}</option>{% endfor %}
+              </select>
+            </div>
+          </div>
+          <div class="form-row js-ai-gemini">
+            <div class="form-group fg">
+              <label class="form-label">Gemini API Key (free)</label>
+              <input class="form-input" type="password" name="AI_GEMINI_API_KEY"
+                     placeholder="{{ '••••••••  (saved — leave blank to keep)' if ai.gemini_key_set else 'AIza…' }}">
+              <div class="field-note"><i class="ti ti-info-circle"></i> Free key: aistudio.google.com → Get API key. Same key as TTS Providers → Gemini.</div>
+            </div>
+            <div class="form-group fg">
+              <label class="form-label">Gemini model</label>
+              <input class="form-input" name="AI_GEMINI_MODEL" value="{{ ai.AI_GEMINI_MODEL }}">
+              <div class="field-note">Flash-Lite models are fastest and have the most free requests.</div>
+            </div>
+          </div>
+          <div class="form-group fg js-ai-fish">
+            <label class="form-label">OpenRouter API Key (used for the Fish Audio voice)</label>
+            <input class="form-input" type="password" name="OPENROUTER_API_KEY"
+                   placeholder="{{ '••••••••  (saved — leave blank to keep)' if ai.key_set else 'sk-or-…' }}">
+          </div>
+          <div class="form-row">
+            <div class="form-group fg js-ai-openrouter">
+              <label class="form-label">OpenRouter brain model (must accept audio)</label>
+              <input class="form-input" name="AI_LLM_MODEL" value="{{ ai.AI_LLM_MODEL }}">
+            </div>
+            <div class="form-group fg">
+              <label class="form-label">Voice model (TTS)</label>
+              <input class="form-input" name="AI_TTS_MODEL" value="{{ ai.AI_TTS_MODEL }}">
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group fg">
+              <label class="form-label">Voice ID (optional)</label>
+              <input class="form-input" name="AI_TTS_VOICE" value="{{ ai.AI_TTS_VOICE }}" placeholder="Fish Audio reference/voice id">
+            </div>
+            <div class="form-group fg">
+              <label class="form-label">End-of-turn silence (ms)</label>
+              <input class="form-input" type="number" min="250" max="2000" step="50" name="AI_SILENCE_MS" value="{{ ai.AI_SILENCE_MS }}">
+            </div>
+            <div class="form-group fg">
+              <label class="form-label">Max AI call (seconds)</label>
+              <input class="form-input" type="number" min="30" max="1800" name="AI_MAX_CALL_SECONDS" value="{{ ai.AI_MAX_CALL_SECONDS }}">
+            </div>
+          </div>
+          <label class="form-label" style="display:flex; gap:8px; align-items:center;">
+            <input type="checkbox" name="AI_BARGE_IN" value="1" {{ 'checked' if ai.AI_BARGE_IN }}> Let the caller interrupt the AI (barge-in)
+          </label>
+          <label class="form-label" style="display:flex; gap:8px; align-items:center;">
+            <input type="checkbox" name="AI_FILLERS" value="1" {{ 'checked' if ai.AI_FILLERS }}> Say "জি… / হ্যাঁ… / আচ্ছা…" instantly while the answer is prepared (Fish voice)
+          </label>
+          <label class="form-label" style="display:flex; gap:8px; align-items:center;">
+            <input type="checkbox" name="AI_GREETING_ON" value="1" {{ 'checked' if ai.AI_GREETING_ON }}> Say a greeting when the call connects (off = wait silently for the caller to speak first)
+          </label>
+          <div class="form-group fg">
+            <label class="form-label">Greeting (spoken as soon as the call connects)</label>
+            <div class="voice-picker-row">
+              <input class="form-input" name="AI_GREETING" id="ai-greeting" value="{{ ai.AI_GREETING }}">
+              <button type="button" class="voice-load-btn" onclick="aiTestVoice()"><i class="ti ti-player-play"></i> Test Voice</button>
+            </div>
+            <div class="field-note" id="ai-voice-status"></div>
+            <audio id="ai-voice-preview" controls style="margin-top:10px; width:100%; display:none;"></audio>
+          </div>
+          <div class="form-group fg">
+            <label class="form-label">Agent instructions (system prompt)</label>
+            <textarea class="form-textarea" name="AI_SYSTEM_PROMPT" rows="4">{{ ai.AI_SYSTEM_PROMPT }}</textarea>
+          </div>
+          <div class="form-group fg">
+            <label class="form-label">Knowledge base (products, prices, address, FAQ…)</label>
+            <textarea class="form-textarea" name="AI_KNOWLEDGE" rows="7" placeholder="যেমন: ৫ কিলোওয়াট প্যাকেজ — দাম ... টাকা। অফিস: ... । ডেলিভারি: ...">{{ ai.AI_KNOWLEDGE }}</textarea>
+            <div class="field-note"><i class="ti ti-info-circle"></i> Kept in the AI's instructions for the whole call, so answers need no extra lookup time.</div>
+          </div>
+          <div class="form-group fg">
+            <label class="form-label">Test the brain (text only, uses saved settings)</label>
+            <div class="voice-picker-row">
+              <input class="form-input" id="ai-test-q" placeholder="তোমাদের ৫ কিলোওয়াট প্যাকেজের দাম কত?">
+              <button type="button" class="voice-load-btn" onclick="aiTestReply()"><i class="ti ti-message-chatbot"></i> Ask</button>
+            </div>
+            <div class="field-note" id="ai-reply-status"></div>
+          </div>
+        </div>
+      </section>
+
       <!-- ── CDR Card ─────────────────────────────────────────── -->
       <section class="card sc-card" id="cdr-settings" style="display:none;">
         <div class="sc-header">
@@ -254,6 +437,59 @@ document.querySelectorAll('.snav-item').forEach(btn => {
     });
   });
 });
+
+// Open a section from the URL hash (e.g. /settings#ai-settings)
+if (location.hash) {
+  const btn = document.querySelector(`.snav-item[data-section="${location.hash.slice(1)}"]`);
+  if (btn) btn.click();
+}
+
+// AI brain provider toggle
+const aiProv = document.getElementById('ai-brain-provider');
+function updateAiProv() {
+  document.querySelectorAll('.js-ai-gemini').forEach(e => e.style.display = aiProv.value === 'gemini' ? '' : 'none');
+  document.querySelectorAll('.js-ai-openrouter').forEach(e => e.style.display = aiProv.value === 'openrouter' ? '' : 'none');
+  document.querySelectorAll('.js-ai-realtime').forEach(e => e.style.display = aiProv.value === 'openai_realtime' ? '' : 'none');
+  document.querySelectorAll('.js-ai-local').forEach(e => e.style.display = aiProv.value === 'local' ? '' : 'none');
+  const fishVoice = aiProv.value === 'openai_realtime' ? document.getElementById('ai-voice-engine').value === 'fish'
+                  : aiProv.value === 'local' ? document.getElementById('ai-local-voice').value === 'fish' : true;
+  document.querySelectorAll('.js-ai-fish').forEach(e => e.style.display = fishVoice ? '' : 'none');
+  document.querySelectorAll('.js-ai-gemtts').forEach(e => e.style.display =
+    aiProv.value === 'local' && document.getElementById('ai-local-voice').value === 'gemini' ? '' : 'none');
+  document.querySelectorAll('.js-ai-eleven').forEach(e => e.style.display =
+    aiProv.value === 'local' && document.getElementById('ai-local-voice').value === 'elevenlabs' ? '' : 'none');
+}
+aiProv.addEventListener('change', updateAiProv);
+document.getElementById('ai-voice-engine').addEventListener('change', updateAiProv);
+document.getElementById('ai-local-voice').addEventListener('change', updateAiProv);
+updateAiProv();
+
+// AI agent tests
+async function aiTestVoice() {
+  const st = document.getElementById('ai-voice-status');
+  const player = document.getElementById('ai-voice-preview');
+  st.textContent = 'Generating voice…';
+  const t0 = performance.now();
+  try {
+    const res = await fetch('/api/ai/test-voice', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text: document.getElementById('ai-greeting').value})});
+    if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.error || res.statusText); }
+    const blob = await res.blob();
+    player.src = URL.createObjectURL(blob); player.style.display = 'block'; player.play();
+    st.textContent = `Voice ready in ${Math.round(performance.now() - t0)} ms (full MP3; live calls stream faster).`;
+  } catch (e) { st.textContent = 'Voice test failed: ' + e.message; }
+}
+async function aiTestReply() {
+  const st = document.getElementById('ai-reply-status');
+  st.textContent = 'Thinking…';
+  try {
+    const res = await fetch('/api/ai/test-reply', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text: document.getElementById('ai-test-q').value})});
+    const j = await res.json();
+    if (!j.ok) throw new Error(j.error);
+    st.textContent = `AI (${j.ms} ms): ${j.reply}`;
+  } catch (e) { st.textContent = 'Test failed: ' + e.message; }
+}
 
 // TTS provider pane switching
 const ttsSelect = document.getElementById('tts-provider-select');
