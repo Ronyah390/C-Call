@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{% block title %}Knowledge Base — C-Call IVR{% endblock %}
+{% block content %}
+<div class="page-header">
+  <div class="page-tag"><i class="ti ti-books"></i> Knowledge Base (RAG)</div>
+  <h1 class="page-title">What the AI agent knows about your business</h1>
+  <p class="page-desc">Upload your business documents (services, prices, doctors, schedules, policies, FAQ). During a call the agent
+    searches them — keywords + meaning (bge-m3), then a reranker picks the best passages — and answers only from what it finds.</p>
+</div>
+
+<div class="card">
+  <div class="card-header">
+    <span class="card-title"><i class="ti ti-building-store" style="color:var(--teal);margin-right:6px;"></i>Business knowledge base</span>
+  </div>
+  <form method="get" action="{{ url_for('knowledge') }}" class="form-row" style="align-items:end;">
+    <div class="form-group" style="margin:0;">
+      <label class="form-label">Open knowledge base</label>
+      <select class="form-select" name="kb" onchange="this.form.submit()">
+        {% for k in kbs %}<option value="{{ k }}" {{ 'selected' if k == kb }}>{{ k }}{{ '  (used by the AI agent)' if k == active_kb }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="form-group" style="margin:0;">
+      <label class="form-label">…or create a new one (one per business)</label>
+      <input class="form-input" name="kb" placeholder="e.g. abc-hospital" onchange="this.form.submit()">
+    </div>
+  </form>
+  <form method="post" action="{{ url_for('knowledge_settings') }}" style="margin-top:1rem;display:flex;gap:1rem;align-items:center;flex-wrap:wrap;">
+    <input type="hidden" name="kb" value="{{ kb }}">
+    <label style="display:flex;gap:8px;align-items:center;"><input type="checkbox" name="AI_RAG" value="1" {{ 'checked' if rag_on }}> Search this knowledge base during AI calls</label>
+    <button class="btn-primary" type="submit"><i class="ti ti-check"></i> Use “{{ kb }}” for the AI agent</button>
+    {% if kb == active_kb %}<span class="pill">Active for AI calls</span>{% endif %}
+  </form>
+</div>
+
+<div class="grid2" style="grid-template-columns:1fr 1fr;gap:1.5rem;">
+  <div class="card" style="margin:0;">
+    <div class="card-header"><span class="card-title"><i class="ti ti-upload" style="color:var(--teal);margin-right:6px;"></i>Add documents to “{{ kb }}”</span></div>
+    <form method="post" action="{{ url_for('knowledge_add') }}" enctype="multipart/form-data">
+      <input type="hidden" name="kb" value="{{ kb }}">
+      <div class="form-group">
+        <label class="form-label">Upload files</label>
+        <input class="form-input" type="file" name="files" multiple accept="{{ supported }}">
+        <div class="field-note"><i class="ti ti-info-circle"></i> {{ supported }} — max 16 MB per upload.</div>
+      </div>
+      <div class="form-group">
+        <label class="form-label">…or paste text</label>
+        <input class="form-input" name="title" placeholder="Title, e.g. Doctor schedule" style="margin-bottom:.5rem;">
+        <textarea class="form-textarea" name="text" rows="7" placeholder="ডাক্তার রহমান — নিউরোলজিস্ট। রবি–বৃহস্পতি সকাল ১০টা–দুপুর ২টা। ভিজিট ফি ৮০০ টাকা।"></textarea>
+      </div>
+      <button class="btn-primary" type="submit"><i class="ti ti-plus"></i> Add to knowledge base</button>
+    </form>
+  </div>
+
+  <div class="card" style="margin:0;">
+    <div class="card-header"><span class="card-title"><i class="ti ti-search" style="color:var(--teal);margin-right:6px;"></i>Test the search</span></div>
+    <div class="form-group">
+      <label class="form-label">Ask like a caller would</label>
+      <input class="form-input" id="kb-q" placeholder="মাথাব্যথার জন্য কোন ডাক্তার দেখাবো?">
+    </div>
+    <label style="display:flex;gap:8px;align-items:center;margin-bottom:1rem;"><input type="checkbox" id="kb-rerank" checked> Use reranker</label>
+    <button class="btn-secondary" type="button" onclick="kbSearch()"><i class="ti ti-search"></i> Search</button>
+    <div id="kb-meta" class="field-note" style="margin-top:1rem;"></div>
+    <div id="kb-results"></div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-header">
+    <span class="card-title"><i class="ti ti-files" style="color:var(--teal);margin-right:6px;"></i>Documents in “{{ kb }}”</span>
+    {% if unembedded %}
+    <form method="post" action="{{ url_for('knowledge_reindex') }}" style="margin:0;">
+      <input type="hidden" name="kb" value="{{ kb }}">
+      <button class="btn-secondary" type="submit"><i class="ti ti-refresh"></i> Re-index {{ unembedded }} chunk(s)</button>
+    </form>
+    {% endif %}
+  </div>
+  {% if docs %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Title</th><th>Source</th><th>Characters</th><th>Chunks</th><th>Search</th><th>Added</th><th></th></tr></thead>
+      <tbody>
+      {% for d in docs %}
+        <tr>
+          <td>{{ d.title }}</td>
+          <td>{{ d.source }}</td>
+          <td class="mono">{{ d.chars }}</td>
+          <td class="mono">{{ d.chunk_count }}</td>
+          <td>{% if d.embed_model %}<span class="pill">keywords + meaning</span>{% else %}<span class="pill">keywords only</span>{% endif %}</td>
+          <td class="mono">{{ (d.created_at or '')[:16] }}</td>
+          <td>
+            <form method="post" action="{{ url_for('knowledge_delete', doc_id=d.id) }}" style="margin:0;" onsubmit="return confirm('Delete this document?');">
+              <input type="hidden" name="kb" value="{{ kb }}">
+              <button class="btn-link" type="submit"><i class="ti ti-trash"></i> Delete</button>
+            </form>
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="field-note">No documents yet. Add your first one above.</p>
+  {% endif %}
+</div>
+
+<script>
+async function kbSearch() {
+  const q = document.getElementById('kb-q').value.trim();
+  const meta = document.getElementById('kb-meta'), out = document.getElementById('kb-results');
+  if (!q) return;
+  meta.textContent = 'Searching…'; out.innerHTML = '';
+  const res = await fetch('{{ url_for("api_knowledge_search") }}', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({query: q, kb: '{{ kb }}', rerank: document.getElementById('kb-rerank').checked})});
+  const data = await res.json();
+  if (data.error) { meta.textContent = data.error; return; }
+  const t = data.timing || {};
+  meta.textContent = `Mode: ${data.mode} · total ${t.total_ms ?? 0} ms (keywords ${t.keyword_ms ?? 0}, vectors ${t.vector_ms ?? '–'}, reranker ${t.rerank_ms ?? '–'})`;
+  if (!data.results.length) { out.innerHTML = '<p class="field-note">Nothing relevant found.</p>'; return; }
+  for (const r of data.results) {
+    const box = document.createElement('div');
+    box.className = 'card'; box.style.margin = '.75rem 0 0'; box.style.padding = '.9rem';
+    const head = document.createElement('div'); head.className = 'field-note';
+    head.textContent = `${r.title} · reranker ${r.rerank ?? '–'} · meaning ${r.vector ?? '–'} · keywords ${r.keyword ?? '–'}`;
+    const body = document.createElement('div'); body.style.whiteSpace = 'pre-wrap'; body.style.marginTop = '.4rem';
+    body.textContent = r.text;
+    box.append(head, body); out.append(box);
+  }
+}
+document.getElementById('kb-q').addEventListener('keydown', e => { if (e.key === 'Enter') kbSearch(); });
+</script>
+{% endblock %}

@@ -332,7 +332,7 @@ def start_direct_bulk(numbers: list[str], audio_name: str, repeat_count: int, me
 def ai_agent_config():
     """Build the AI agent configuration from Settings."""
     from ai_agent import (AgentConfig, DEFAULT_ELEVENLABS_MODEL, DEFAULT_GEMINI_MODEL, DEFAULT_GEMINI_TTS_MODEL, DEFAULT_GREETING, DEFAULT_LLM_MODEL, DEFAULT_LOCAL_MODEL,
-                          DEFAULT_LOCAL_URL, DEFAULT_SYSTEM_PROMPT, DEFAULT_TTS_MODEL)
+                          DEFAULT_LIVE_MODEL, DEFAULT_LOCAL_URL, DEFAULT_SYSTEM_PROMPT, DEFAULT_TTS_MODEL)
 
     def num(key: str, default: int) -> int:
         try:
@@ -370,11 +370,17 @@ def ai_agent_config():
         max_call_s=num("AI_MAX_CALL_SECONDS", 300),
         barge_in=db.get_setting("AI_BARGE_IN", "1") != "0",
         fillers=db.get_setting("AI_FILLERS", "1") != "0",
+        rag=db.get_setting("AI_RAG", "1") != "0",
+        kb=db.get_setting("AI_KB", "") or "default",
+        live_model=db.get_setting("AI_LIVE_MODEL", "") or DEFAULT_LIVE_MODEL,
+        live_voice=db.get_setting("AI_LIVE_VOICE", "") or "Kore",
+        live_language=db.get_setting("AI_LIVE_LANGUAGE", ""),
     )
 
 
 def _brain_label(cfg) -> str:
     return {"openai_realtime": cfg.realtime_model, "gemini": cfg.gemini_model,
+            "gemini_live": f"Gemini Live {cfg.live_model} ({cfg.live_voice})",
             "local": f"GPU {cfg.local_model} + {cfg.local_voice} voice"}.get(cfg.brain_provider, cfg.llm_model)
 
 
@@ -406,6 +412,9 @@ def start_ai_call(number: str, *, name: str = "") -> int:
     if cfg.brain_provider == "openai_realtime":
         from realtime_agent import RealtimeSession
         session = RealtimeSession(cfg)
+    elif cfg.brain_provider == "gemini_live":
+        from gemini_live_agent import GeminiLiveSession
+        session = GeminiLiveSession(cfg)
     else:
         session = AgentSession(cfg)
     _executor.submit(_run_ivr_thread, call_id, dial_target, None, sip, session)

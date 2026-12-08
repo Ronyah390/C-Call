@@ -215,8 +215,35 @@
               <option value="gemini" {{ 'selected' if ai.AI_BRAIN_PROVIDER == 'gemini' }}>Google Gemini — free API key + Fish voice</option>
               <option value="openrouter" {{ 'selected' if ai.AI_BRAIN_PROVIDER == 'openrouter' }}>OpenRouter — needs at least $0.50 credit for audio</option>
               <option value="local" {{ 'selected' if ai.AI_BRAIN_PROVIDER == 'local' }}>Own GPU server — Hishab hearing + Nemotron E4B brain (local, fastest)</option>
+              <option value="gemini_live" {{ 'selected' if ai.AI_BRAIN_PROVIDER == 'gemini_live' }}>Gemini Live — native audio: hears, thinks + speaks on one WebSocket (Gemini API key)</option>
             </select>
           </div>
+          <div class="form-row js-ai-live">
+            <div class="form-group fg">
+              <label class="form-label">Gemini API Key</label>
+              <input class="form-input" type="password" name="AI_GEMINI_API_KEY"
+                     placeholder="{{ '••••••••  (saved — leave blank to keep)' if ai.gemini_key_set else 'AIza…' }}">
+              <div class="field-note"><i class="ti ti-info-circle"></i> aistudio.google.com → Get API key. Same key as TTS Providers → Gemini.</div>
+            </div>
+            <div class="form-group fg">
+              <label class="form-label">Live model</label>
+              <input class="form-input" name="AI_LIVE_MODEL" value="{{ ai.AI_LIVE_MODEL }}" placeholder="gemini-4-live">
+              <div class="field-note">gemini-4-live (newest) · gemini-3.8-live (stable)</div>
+            </div>
+            <div class="form-group fg">
+              <label class="form-label">Voice</label>
+              <select class="form-select" name="AI_LIVE_VOICE">
+                {% for v in live_voices %}<option value="{{ v }}" {{ 'selected' if ai.AI_LIVE_VOICE == v }}>{{ v }}</option>{% endfor %}
+              </select>
+            </div>
+            <div class="form-group fg">
+              <label class="form-label">Language code (optional)</label>
+              <input class="form-input" name="AI_LIVE_LANGUAGE" value="{{ ai.AI_LIVE_LANGUAGE }}" placeholder="bn-IN — blank lets Gemini follow the caller">
+            </div>
+          </div>
+          <div class="field-note js-ai-live" style="margin-bottom:1rem;"><i class="ti ti-books"></i>
+            Business questions are answered from the <a class="btn-link" href="{{ url_for('knowledge') }}">Knowledge base</a>
+            (hybrid search + reranker) through a search tool; the agent says “একটু দেখে বলছি…” while it looks.</div>
           <div class="form-row js-ai-local">
             <div class="form-group fg">
               <label class="form-label">GPU server address</label>
@@ -451,8 +478,10 @@ function updateAiProv() {
   document.querySelectorAll('.js-ai-openrouter').forEach(e => e.style.display = aiProv.value === 'openrouter' ? '' : 'none');
   document.querySelectorAll('.js-ai-realtime').forEach(e => e.style.display = aiProv.value === 'openai_realtime' ? '' : 'none');
   document.querySelectorAll('.js-ai-local').forEach(e => e.style.display = aiProv.value === 'local' ? '' : 'none');
+  document.querySelectorAll('.js-ai-live').forEach(e => e.style.display = aiProv.value === 'gemini_live' ? '' : 'none');
   const fishVoice = aiProv.value === 'openai_realtime' ? document.getElementById('ai-voice-engine').value === 'fish'
-                  : aiProv.value === 'local' ? document.getElementById('ai-local-voice').value === 'fish' : true;
+                  : aiProv.value === 'local' ? document.getElementById('ai-local-voice').value === 'fish'
+                  : aiProv.value !== 'gemini_live';
   document.querySelectorAll('.js-ai-fish').forEach(e => e.style.display = fishVoice ? '' : 'none');
   document.querySelectorAll('.js-ai-gemtts').forEach(e => e.style.display =
     aiProv.value === 'local' && document.getElementById('ai-local-voice').value === 'gemini' ? '' : 'none');
@@ -487,7 +516,8 @@ async function aiTestReply() {
       body: JSON.stringify({text: document.getElementById('ai-test-q').value})});
     const j = await res.json();
     if (!j.ok) throw new Error(j.error);
-    st.textContent = `AI (${j.ms} ms): ${j.reply}`;
+    st.textContent = `AI (${j.ms} ms${j.first_audio_ms ? `, first audio ${j.first_audio_ms} ms` : ''}): ${j.reply}`
+      + (j.searches && j.searches.length ? `  · searched: ${j.searches.map(s => s.call).join(' | ')}` : '');
   } catch (e) { st.textContent = 'Test failed: ' + e.message; }
 }
 

@@ -45,6 +45,7 @@ DEFAULT_LOCAL_URL = "http://127.0.0.1:8100"
 DEFAULT_LOCAL_MODEL = "hf.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB"
 LOCAL_VOICES = ("fish", "openai", "elevenlabs", "gemini", "kokoro", "mms", "parler")
 DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-tts"   # Bangla + English, ~0.65 s to first audio
+DEFAULT_LIVE_MODEL = "gemini-4-live"                  # Gemini Live: native audio in + out on one WebSocket
 DEFAULT_ELEVENLABS_MODEL = "eleven_v4_turbo"     # Bangla + English, ~150 ms to first audio
 DEFAULT_GREETING = "আসসালামু আলাইকুম! আমি আপনার এআই সহকারী। আপনাকে কীভাবে সাহায্য করতে পারি?"
 DEFAULT_SYSTEM_PROMPT = (
@@ -575,6 +576,11 @@ class AgentConfig:
     fillers: bool = True           # say "জি…/হ্যাঁ…" instantly when the caller stops (Fish voice mode)
     vad_min_rms: int = 450
     max_history_turns: int = 8
+    rag: bool = True                          # search the knowledge base (rag.py) during calls
+    kb: str = "default"                       # which business knowledge base
+    live_model: str = DEFAULT_LIVE_MODEL      # Gemini Live model (brain_provider = gemini_live)
+    live_voice: str = "Kore"
+    live_language: str = ""                   # e.g. bn-IN; blank = model decides
 
     def full_system_prompt(self, plain: bool = False) -> str:
         """plain=True: reply text only (the caller's words were already transcribed)."""
@@ -598,6 +604,10 @@ class AgentConfig:
                 return "OpenAI API key is missing. Add it in Settings → AI Agent."
             if self.realtime_voice_engine == "fish" and not self.api_key:
                 return "OpenRouter API key is missing (needed for the Fish Audio voice). Add it in Settings → AI Agent."
+            return ""
+        if self.brain_provider == "gemini_live":
+            if not self.gemini_api_key:
+                return "Gemini API key is missing (needed for Gemini Live). Add it in Settings."
             return ""
         if self.brain_provider == "local":
             if not self.local_url:
@@ -635,6 +645,22 @@ def caller_language(heard: str) -> str:
     return "en" if hits >= 3 or (hits >= 2 and hits / len(words) >= 0.25) else "bn"
 
 
+def retrieve_context(cfg: AgentConfig, heard: str, history: list | None = None) -> str:
+    """Knowledge-base passages for this caller turn ('' when RAG is off, empty or failing)."""
+    if not cfg.rag or len(heard.strip()) < 4:
+        return ""
+    try:
+        import rag
+        if not rag.has_documents(cfg.kb):
+            return ""
+        query = heard
+        if history and len(heard.split()) <= 3:          # "আর ফি কত?" -> add the previous question
+            query = f"{history[-1][0]} {heard}"
+        return rag.context_block(rag.search(query, kb=cfg.kb, top_k=3, fast=True)["results"])
+    except Exception:
+        return ""                                         # never break a call because of search
+
+
 def brain_stream(cfg: AgentConfig, history: list, wav: bytes | None = None, text: str | None = None):
     """Stream the agent's raw answer (HEARD/REPLY format) for this turn.
 
@@ -647,6 +673,12 @@ def brain_stream(cfg: AgentConfig, history: list, wav: bytes | None = None, text
             yield "REPLY: \nHEARD: "
             return
         msgs = [{"role": "system", "content": cfg.full_system_prompt(plain=True)}]
+        found = retrieve_context(cfg, heard, history)
+        if found:
+            msgs[0]["content"] += (
+                "\n\nRELEVANT BUSINESS INFORMATION (searched from the knowledge base for this question; "
+                "answer from it, and if it does not contain the answer say a representative will confirm):\n"
+                + found)
         for h, r in history:
             msgs.append({"role": "user", "content": h})
             msgs.append({"role": "assistant", "content": r})

@@ -1,0 +1,472 @@
+"""Gemini Live (native audio) agent for live SIP calls.
+
+One WebSocket does everything: the caller's audio is streamed to Gemini as 8 kHz PCM, Gemini
+detects the end of speech itself, thinks, and streams its own spoken answer back (24 kHz PCM,
+resampled to 8 kHz mu-law for RTP). Barge-in is handled by Gemini ("interrupted").
+
+Business knowledge comes from the RAG knowledge base (rag.py) through a `search_knowledge`
+tool: Gemini says a short "একটু দেখে বলছি…" and calls the tool; the hybrid search + reranker
+result goes back as the tool response and Gemini answers from it.
+
+The WebSocket is opened and configured while the phone is still ringing.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import re
+import threading
+import time
+from array import array
+
+import websocket  # websocket-client
+
+from ai_agent import AgentConfig, AgentSession, Resampler, decode_g711, pcm16_to_ulaw
+
+LIVE_URL = ("wss://generativelanguage.googleapis.com/ws/"
+            "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={key}")
+LIVE_VOICES = ("Kore", "Zephyr", "Puck", "Charon", "Fenrir", "Leda", "Orus", "Aoede")
+
+_VOICE_RULES = (
+    "\n\nYou are speaking on a live phone call. Speak natural, fluent Bangladeshi Bangla with a native accent, "
+    "a calm medium pace and a warm, friendly customer-care tone, unless the caller uses another language "
+    "(then answer in their language). Keep every answer short: usually one or two short sentences. "
+    "Never read out lists, markdown, symbols or emojis. "
+    "General knowledge questions may be answered briefly. Business facts are different: NEVER invent the "
+    "business's prices, doctors, schedules, address, phone numbers, offers, stock, warranty or delivery times. "
+    "When the caller says goodbye or the conversation is clearly finished, say a short goodbye and then call "
+    "the end_call function."
+)
+
+_RAG_RULES = (
+    "\n\nKNOWLEDGE BASE TOOL: for ANY question about this business (services, prices, fees, doctors or staff, "
+    "schedules, availability, address, policies, products, offers), first say a very short natural phrase "
+    "such as 'একটু দেখে বলছি…' or 'জি, দেখছি…', then call search_knowledge with a clear search query "
+    "(the caller's question, rewritten to be self-contained, in Bangla or English). Answer ONLY from what "
+    "the tool returns, in one or two short sentences. If the result does not contain the answer, say "
+    "politely that a representative will confirm it. Do not search for greetings or small talk. "
+    "While waiting you may ask for a detail you still need (for example the preferred day or time)."
+)
+
+
+# Played by the app the moment a knowledge search starts, if the agent has not said anything yet
+# this turn, so the caller never sits in silence while the search + answer run (~1-1.5 s).
+SEARCH_FILLERS = ("একটু দেখে বলছি…", "জি, দেখছি…", "এক সেকেন্ড, দেখে নিচ্ছি…")
+
+
+def search_filler_clips(cfg: AgentConfig) -> list[bytes]:
+    """8 kHz mu-law filler clips in the Live voice (made once with Gemini TTS, then cached on disk)."""
+    import hashlib
+    from ai_agent import DEFAULT_GEMINI_TTS_MODEL, stream_gemini_tts_pcm
+    from audio import SOUNDS_DIR, ensure_dirs
+    from realtime_agent import trim_silence
+    ensure_dirs()
+    model = cfg.gemini_tts_model or DEFAULT_GEMINI_TTS_MODEL
+    clips = []
+    for text in SEARCH_FILLERS:
+        key = hashlib.sha1(f"live-filler|{model}|{cfg.live_voice}|{text}".encode("utf-8")).hexdigest()[:16]
+        path = SOUNDS_DIR / f"ai-live-filler-{key}.ulaw"
+        try:
+            if path.exists() and path.stat().st_size > 0:
+                clips.append(path.read_bytes())
+                continue
+            resampler, ulaw = None, bytearray()
+            for rate, chunk in stream_gemini_tts_pcm(cfg.gemini_api_key, model, cfg.live_voice, text):
+                resampler = resampler or Resampler(rate, 8000)
+                samples = array("h")
+                samples.frombytes(chunk)
+                ulaw += pcm16_to_ulaw(resampler.feed(samples))
+            data = trim_silence(bytes(ulaw))
+            if data and len(data) < 8000 * 3:            # a filler must be short (< 3 s)
+                path.write_bytes(data)
+                clips.append(data)
+        except Exception:
+            continue
+    return clips
+
+
+def live_instructions(cfg: AgentConfig, use_tool: bool) -> str:
+    prompt = cfg.system_prompt.strip()
+    if cfg.knowledge.strip():
+        prompt += ("\n\nALWAYS-TRUE BUSINESS FACTS (use for questions about the business):\n"
+                   + cfg.knowledge.strip())
+    prompt += _VOICE_RULES
+    if use_tool:
+        prompt += _RAG_RULES
+    return prompt
+
+
+def _tools(use_tool: bool) -> list:
+    decls = [{
+        "name": "end_call",
+        "description": "Hang up the phone call. Call this only after you have said goodbye.",
+        "behavior": "BLOCKING",
+    }]
+    if use_tool:
+        decls.insert(0, {
+            "name": "search_knowledge",
+            "description": ("Search the business knowledge base (documents about services, prices, doctors, "
+                            "schedules, policies). Returns the most relevant passages."),
+            "behavior": "BLOCKING",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {"query": {"type": "STRING",
+                                         "description": "Self-contained search query in Bangla or English."}},
+                "required": ["query"],
+            },
+        })
+    return [{"functionDeclarations": decls}]
+
+
+def _rag_ready(cfg: AgentConfig) -> bool:
+    if not cfg.rag:
+        return False
+    try:
+        import rag
+        return rag.has_documents(cfg.kb)
+    except Exception:
+        return False
+
+
+def setup_message(cfg: AgentConfig, use_tool: bool, transcribe_input: bool = True) -> dict:
+    speech: dict = {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": cfg.live_voice or "Kore"}}}
+    if cfg.live_language.strip():
+        speech["languageCode"] = cfg.live_language.strip()
+    setup: dict = {
+        "model": f"models/{cfg.live_model}",
+        "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": speech},
+        "systemInstruction": {"parts": [{"text": live_instructions(cfg, use_tool)}]},
+        "tools": _tools(use_tool),
+        "outputAudioTranscription": {},
+        "realtimeInputConfig": {
+            "automaticActivityDetection": {
+                "silenceDurationMs": max(200, int(cfg.silence_ms)),
+                "prefixPaddingMs": 200,
+            },
+            "activityHandling": "START_OF_ACTIVITY_INTERRUPTS" if cfg.barge_in else "NO_INTERRUPTION",
+        },
+    }
+    if transcribe_input:
+        setup["inputAudioTranscription"] = {}
+    return {"setup": setup}
+
+
+def run_tool(cfg: AgentConfig, name: str, args: dict) -> tuple[dict, str]:
+    """Execute one function call. Returns (response object, log line)."""
+    if name == "search_knowledge":
+        query = str((args or {}).get("query") or "").strip()
+        try:
+            import rag
+            found = rag.search(query, kb=cfg.kb, top_k=3, fast=True)
+            context = rag.context_block(found["results"])
+            mode = found.get("mode", "")
+            ms = found.get("timing", {}).get("total_ms", 0)
+        except Exception as exc:
+            context, mode, ms = "", f"error: {exc}", 0
+        result = context or "No matching information was found in the knowledge base."
+        return {"result": result}, f"{query} → {len(context)} chars ({mode}, {ms} ms)"
+    if name == "end_call":
+        return {"result": "ok"}, "end_call"
+    return {"error": f"unknown function {name}"}, f"unknown function {name}"
+
+
+def _connect(cfg: AgentConfig, use_tool: bool, transcribe_input: bool = True, timeout: float = 15):
+    ws = websocket.create_connection(LIVE_URL.format(key=cfg.gemini_api_key), timeout=timeout,
+                                     enable_multithread=True)
+    ws.send(json.dumps(setup_message(cfg, use_tool, transcribe_input)))
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        raw = ws.recv()
+        if not raw:
+            continue
+        msg = json.loads(raw)
+        if "setupComplete" in msg:
+            ws.settimeout(None)
+            return ws
+        if "error" in msg:
+            raise RuntimeError(json.dumps(msg["error"])[:300])
+    raise RuntimeError("Gemini Live setup timed out")
+
+
+def _rate_of(mime: str) -> int:
+    m = re.search(r"rate=(\d+)", mime or "")
+    return int(m.group(1)) if m else 24000
+
+
+class GeminiLiveSession(AgentSession):
+    """Same call interface as AgentSession (prepare / run), powered by the Gemini Live API."""
+
+    def __init__(self, cfg: AgentConfig):
+        super().__init__(cfg)
+        self.ws: websocket.WebSocket | None = None
+        self._connect_thread: threading.Thread | None = None
+        self._connect_error = ""
+        self._use_tool = False
+        self._resampler: Resampler | None = None
+        self._resampler_rate = 0
+        self._heard = ""                      # caller words of the current turn (input transcription)
+        self._said = ""                       # agent words of the current turn (output transcription)
+        self._last_heard_at = 0.0
+        self._turn_audio_started = 0.0
+        self._send_lock = threading.Lock()
+        self._search_fillers: list[bytes] = []
+        self._last_filler = -1
+
+    # -- connection (runs while the phone rings) -----------------------------
+    def prepare(self) -> None:
+        self._use_tool = _rag_ready(self.cfg)
+        if self._use_tool and self.cfg.fillers:
+            def fillers():
+                self._search_fillers = search_filler_clips(self.cfg)
+            threading.Thread(target=fillers, daemon=True).start()
+
+        def connect():
+            try:
+                self.ws = _connect(self.cfg, self._use_tool)
+            except websocket.WebSocketBadStatusException as exc:
+                self._connect_error = f"HTTP {exc.status_code}: {exc}"
+            except Exception as exc:
+                self._connect_error = str(exc)
+        self._connect_thread = threading.Thread(target=connect, daemon=True)
+        self._connect_thread.start()
+
+    def _send(self, msg: dict) -> None:
+        if self.ws is None:
+            return
+        try:
+            with self._send_lock:
+                self.ws.send(json.dumps(msg))
+        except Exception:
+            pass
+
+    # -- server messages -----------------------------------------------------
+    def _play(self, pcm: bytes, rate: int) -> None:
+        if self._resampler is None or self._resampler_rate != rate:
+            self._resampler = Resampler(rate, 8000)
+            self._resampler_rate = rate
+        samples = array("h")
+        samples.frombytes(pcm[: len(pcm) & ~1])
+        self._enqueue(pcm16_to_ulaw(self._resampler.feed(samples)), self._speaking_gen)
+
+    def _flush_turn(self, call) -> None:
+        if self._heard.strip():
+            call._emit("ai_heard", detail=self._heard.strip())
+        if self._said.strip():
+            latency = 0
+            if self._turn_audio_started and self._last_heard_at:
+                latency = max(0, int((self._turn_audio_started - self._last_heard_at) * 1000))
+            call._emit("ai_reply", detail=self._said.strip(), response_ms=latency)
+        self._heard = ""
+        self._said = ""
+        self._turn_audio_started = 0.0
+
+    def _play_search_filler(self) -> None:
+        if not self._search_fillers or self._turn_audio_started or self._is_speaking():
+            return
+        import random
+        choices = [i for i in range(len(self._search_fillers)) if i != self._last_filler] or [0]
+        i = random.choice(choices)
+        self._last_filler = i
+        self._enqueue(self._search_fillers[i], self._speaking_gen)
+
+    def _handle_tool_calls(self, calls: list, call) -> None:
+        if any(fc.get("name") == "search_knowledge" for fc in calls):
+            self._play_search_filler()
+
+        def work():
+            responses = []
+            for fc in calls:
+                t0 = time.monotonic()
+                response, log = run_tool(self.cfg, fc.get("name", ""), fc.get("args") or {})
+                if fc.get("name") == "end_call":
+                    self._end_requested = True
+                else:
+                    call._emit("ai_search", detail=log, response_ms=int((time.monotonic() - t0) * 1000))
+                responses.append({"id": fc.get("id", ""), "name": fc.get("name", ""), "response": response})
+            self._send({"toolResponse": {"functionResponses": responses}})
+        threading.Thread(target=work, daemon=True).start()
+
+    def _receiver(self, call, stop: threading.Event) -> None:
+        while not stop.is_set() and self.ws is not None:
+            try:
+                raw = self.ws.recv()
+            except Exception:
+                if not stop.is_set():
+                    call._emit("ai_error", detail="Gemini Live connection closed")
+                    stop.set()
+                return
+            if not raw:
+                continue
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue
+
+            sc = msg.get("serverContent")
+            if sc:
+                if sc.get("interrupted"):
+                    if self._is_speaking():
+                        call._emit("ai_barge_in", detail="caller interrupted")
+                    self._stop_speaking()
+                    self._resampler = None
+                    self._reply_busy.clear()
+                it = sc.get("inputTranscription") or {}
+                if it.get("text"):
+                    self._heard += it["text"]
+                    self._last_heard_at = time.monotonic()
+                ot = sc.get("outputTranscription") or {}
+                if ot.get("text"):
+                    self._said += ot["text"]
+                for part in (sc.get("modelTurn") or {}).get("parts") or []:
+                    blob = part.get("inlineData") or {}
+                    if blob.get("data"):
+                        if not self._turn_audio_started:
+                            self._turn_audio_started = time.monotonic()
+                        self._reply_busy.set()
+                        self._play(base64.b64decode(blob["data"]), _rate_of(blob.get("mimeType", "")))
+                if sc.get("turnComplete"):
+                    self._reply_busy.clear()
+                    self._flush_turn(call)
+                continue
+
+            if "toolCall" in msg:
+                self._handle_tool_calls((msg["toolCall"] or {}).get("functionCalls") or [], call)
+            elif "goAway" in msg:
+                call._emit("ai_error", detail=f"Gemini Live will close soon ({(msg['goAway'] or {}).get('timeLeft', '')})")
+            elif "error" in msg:
+                call._emit("ai_error", detail=f"Gemini Live: {json.dumps(msg['error'])[:300]}")
+
+    # -- call loop -------------------------------------------------------------
+    def run(self, call, remote_ip: str, remote_port: int, result) -> None:
+        cfg = self.cfg
+        stop = threading.Event()
+        send_thread = threading.Thread(target=self._rtp_sender, args=(call, remote_ip, remote_port, stop), daemon=True)
+        send_thread.start()
+
+        if self._connect_thread is not None:
+            self._connect_thread.join(timeout=15)
+        if self.ws is None:
+            call._emit("ai_error", detail=f"Gemini Live connect failed: {self._connect_error or 'timeout'}")
+            stop.set()
+            send_thread.join(timeout=1)
+            return
+
+        recv_thread = threading.Thread(target=self._receiver, args=(call, stop), daemon=True)
+        recv_thread.start()
+
+        # The agent speaks first.
+        greet = cfg.greeting.strip()
+        self._send({"clientContent": {"turns": [{"role": "user", "parts": [{"text": (
+            f"(The phone call has just connected.) Greet the caller now. Say exactly this, naturally: {greet}"
+            if greet else "(The phone call has just connected.) Greet the caller briefly in Bangla and ask how you can help.")}]}],
+            "turnComplete": True}})
+
+        started = time.monotonic()
+        batch = bytearray()
+        try:
+            while not call.cancel_requested and not stop.is_set():
+                if time.monotonic() - started > cfg.max_call_s:
+                    call._emit("ai_end", detail="max AI call duration reached")
+                    break
+                if self._end_requested and not self._reply_busy.is_set() and not self._is_speaking():
+                    time.sleep(0.4)
+                    call._emit("completed", detail="agent ended the conversation")
+                    result.reached_terminal = True
+                    break
+
+                got = False
+                for _ in range(32):
+                    try:
+                        data, _addr = call.rtp.recvfrom(2048)
+                    except (BlockingIOError, OSError):
+                        break
+                    got = True
+                    if len(data) < 12:
+                        continue
+                    pt = data[1] & 0x7F
+                    cc = data[0] & 0x0F
+                    payload = data[12 + 4 * cc:]
+                    if pt not in (0, 8) or not payload:
+                        continue
+                    batch += decode_g711(payload, pt).tobytes()      # 8 kHz PCM16 little-endian
+                    if call.record:
+                        call._recording.extend(payload if pt == 0 else pcm16_to_ulaw(decode_g711(payload, pt)))
+                if len(batch) >= 640:   # send every ~40 ms
+                    self._send({"realtimeInput": {"audio": {
+                        "data": base64.b64encode(bytes(batch)).decode("ascii"),
+                        "mimeType": "audio/pcm;rate=8000"}}})
+                    batch.clear()
+                call._poll_sip_bye()
+                if not got:
+                    time.sleep(0.01)
+        finally:
+            deadline = time.monotonic() + 10
+            while (not call.cancel_requested and not stop.is_set() and time.monotonic() < deadline
+                   and (self._is_speaking() or self._reply_busy.is_set())):
+                call._poll_sip_bye()
+                time.sleep(0.05)
+            stop.set()
+            try:
+                if self.ws is not None:
+                    self.ws.close()
+            except Exception:
+                pass
+            send_thread.join(timeout=1)
+            recv_thread.join(timeout=2)
+
+
+def live_test_reply(cfg: AgentConfig, user_text: str, wav_path: str | None = None) -> dict:
+    """Ask Gemini Live one typed question (Settings → Ask) and collect what it says.
+
+    Returns {"reply", "first_audio_ms", "total_ms", "searches": [...], "audio_seconds"}; when wav_path is
+    given the spoken answer is also saved there (24 kHz WAV) so it can be played back.
+    """
+    use_tool = _rag_ready(cfg)
+    t0 = time.monotonic()
+    ws = _connect(cfg, use_tool, transcribe_input=False, timeout=30)
+    connect_ms = int((time.monotonic() - t0) * 1000)
+    t0 = time.monotonic()                 # answer timing starts after the connection (calls connect while ringing)
+    pcm = bytearray()
+    rate = 24000
+    reply, searches = "", []
+    first_audio = None
+    try:
+        ws.settimeout(45)
+        ws.send(json.dumps({"clientContent": {"turns": [{"role": "user", "parts": [{"text": user_text}]}],
+                                              "turnComplete": True}}))
+        while True:
+            msg = json.loads(ws.recv())
+            sc = msg.get("serverContent")
+            if sc:
+                for part in (sc.get("modelTurn") or {}).get("parts") or []:
+                    blob = part.get("inlineData") or {}
+                    if blob.get("data"):
+                        first_audio = first_audio or time.monotonic()
+                        rate = _rate_of(blob.get("mimeType", ""))
+                        pcm += base64.b64decode(blob["data"])
+                reply += (sc.get("outputTranscription") or {}).get("text", "")
+                if sc.get("turnComplete"):
+                    break
+            elif "toolCall" in msg:
+                responses = []
+                for fc in (msg["toolCall"] or {}).get("functionCalls") or []:
+                    t1 = time.monotonic()
+                    response, log = run_tool(cfg, fc.get("name", ""), fc.get("args") or {})
+                    searches.append({"call": log, "ms": int((time.monotonic() - t1) * 1000)})
+                    responses.append({"id": fc.get("id", ""), "name": fc.get("name", ""), "response": response})
+                ws.send(json.dumps({"toolResponse": {"functionResponses": responses}}))
+            elif "error" in msg:
+                raise RuntimeError(json.dumps(msg["error"])[:300])
+    finally:
+        ws.close()
+    if wav_path and pcm:
+        import wave
+        with wave.open(wav_path, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            w.writeframes(bytes(pcm))
+    return {"reply": reply.strip(), "searches": searches, "connect_ms": connect_ms,
+            "first_audio_ms": int((first_audio - t0) * 1000) if first_audio else None,
+            "total_ms": int((time.monotonic() - t0) * 1000),
+            "audio_seconds": round(len(pcm) / 2 / rate, 1)}

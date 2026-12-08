@@ -5,3 +5,6 @@ Werkzeug==3.0.3
 psycopg[binary]>=3.1
 psycopg-pool>=3.1
 websocket-client>=1.8
+numpy>=2.0
+pypdf>=5.0
+python-docx>=1.1

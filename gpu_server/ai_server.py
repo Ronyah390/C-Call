@@ -26,12 +26,13 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 OLLAMA = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
 TOKEN = os.environ.get("AI_SERVER_TOKEN", "").strip()
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "large-v3-turbo")   # beat large-v3 on 8 kHz Bangla in tests
+WHISPER_ON = WHISPER_MODEL.strip().lower() not in ("", "off", "0", "none")   # "off": Hishab only (saves GPU memory)
 WARM_LLM = os.environ.get("WARM_LLM", "hf.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB")
 PRELOAD_PARLER = os.environ.get("PRELOAD_PARLER", "0") == "1"   # Indic Parler is gated: needs HF_TOKEN
 HISHAB_URL = os.environ.get("HISHAB_URL", "http://127.0.0.1:8101/stt")   # blank = Whisper only
 KOKORO_URL = os.environ.get("KOKORO_URL", "http://127.0.0.1:8102/tts")   # Kokoro-82M service (kokoro_tts.py)
 BN_PROMPT =os.environ.get("WHISPER_BN_PROMPT", "আসসালামু আলাইকুম। জি, বলুন। আমি বাংলায় কথা বলছি।")
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+DEVICE = os.environ.get("AI_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")   # AI_DEVICE=cpu: leave the GPU to Ollama/Hishab
 
 app = FastAPI(title="C-Call AI server")
 _gpu_lock = threading.Lock()        # one GPU job at a time for STT/TTS (they are short)
@@ -74,6 +75,8 @@ async def stt(request: Request, language: str = "bn"):
                         "engine": "hishab"}
         except Exception as exc:
             print("hishab failed, using whisper:", exc)
+    if not WHISPER_ON:
+        raise HTTPException(503, "Whisper is off (WHISPER_MODEL=off) and Hishab did not answer")
     data, rate = sf.read(io.BytesIO(raw), dtype="float32")
     audio = _to_16k(data, rate)
 
@@ -189,20 +192,107 @@ async def tts(request: Request):
     return Response(pcm, media_type=f"audio/pcm; rate={rate}")
 
 
+# ---------------------------------------------------------------- RAG: embeddings + reranker
+EMBED_MODEL = os.environ.get("EMBED_MODEL", "BAAI/bge-m3")                     # Bangla + English, 1024-dim
+RERANK_MODEL = os.environ.get("RERANK_MODEL", "BAAI/bge-reranker-v2-m3")       # multilingual cross-encoder
+RAG_DEVICE = os.environ.get("RAG_DEVICE", "cpu")      # cpu by default: the GPU is kept for the brain + hearing
+if RAG_DEVICE == "cpu":
+    torch.set_num_threads(max(1, (os.cpu_count() or 2) // 2))   # physical cores: fastest for the CPU reranker
+_rag_lock = threading.Lock()
+
+
+def _embedder():
+    if "embed" not in _models:
+        from transformers import AutoModel, AutoTokenizer
+        tok = AutoTokenizer.from_pretrained(EMBED_MODEL)
+        model = AutoModel.from_pretrained(EMBED_MODEL).to(RAG_DEVICE).eval()
+        _models["embed"] = (tok, model)
+    return _models["embed"]
+
+
+def _reranker():
+    if "rerank" not in _models:
+        from transformers import AutoModelForSequenceClassification, AutoTokenizer
+        tok = AutoTokenizer.from_pretrained(RERANK_MODEL)
+        model = AutoModelForSequenceClassification.from_pretrained(RERANK_MODEL).to(RAG_DEVICE).eval()
+        _models["rerank"] = (tok, model)
+    return _models["rerank"]
+
+
+def embed_texts(texts: list[str], batch: int = 16) -> np.ndarray:
+    """L2-normalised CLS embeddings (bge-m3 dense vectors), float32 [n, dim]."""
+    tok, model = _embedder()
+    out = []
+    with _rag_lock, torch.inference_mode():
+        for i in range(0, len(texts), batch):
+            enc = tok(texts[i:i + batch], padding=True, truncation=True, max_length=512,
+                      return_tensors="pt").to(RAG_DEVICE)
+            vec = model(**enc).last_hidden_state[:, 0]
+            out.append(torch.nn.functional.normalize(vec, dim=-1).float().cpu().numpy())
+    return np.concatenate(out) if out else np.zeros((0, 1024), dtype=np.float32)
+
+
+def rerank_scores(query: str, texts: list[str]) -> list[float]:
+    """Relevance 0..1 of each text for the query (cross-encoder, sigmoid of the logit)."""
+    if not texts:
+        return []
+    tok, model = _reranker()
+    with _rag_lock, torch.inference_mode():
+        enc = tok([[query, t] for t in texts], padding=True, truncation=True, max_length=256,
+                  return_tensors="pt").to(RAG_DEVICE)
+        logits = model(**enc).logits.view(-1).float()
+        return torch.sigmoid(logits).cpu().tolist()
+
+
+@app.post("/embed")
+async def embed(request: Request):
+    """{"texts": [...]} -> {"model", "dim", "b64": base64 of float32 little-endian [n*dim]}."""
+    _auth(request)
+    body = await request.json()
+    texts = [str(t) for t in (body.get("texts") or [])]
+    if not texts:
+        raise HTTPException(400, "texts is empty")
+    import anyio
+    import base64
+    t0 = time.monotonic()
+    vecs = await anyio.to_thread.run_sync(embed_texts, texts)
+    return {"model": EMBED_MODEL, "dim": int(vecs.shape[1]), "ms": int((time.monotonic() - t0) * 1000),
+            "b64": base64.b64encode(vecs.astype("<f4").tobytes()).decode("ascii")}
+
+
+@app.post("/rerank")
+async def rerank(request: Request):
+    """{"query": "...", "texts": [...]} -> {"scores": [...]} in the same order."""
+    _auth(request)
+    body = await request.json()
+    import anyio
+    t0 = time.monotonic()
+    scores = await anyio.to_thread.run_sync(rerank_scores, str(body.get("query") or ""),
+                                            [str(t) for t in (body.get("texts") or [])])
+    return {"model": RERANK_MODEL, "scores": scores, "ms": int((time.monotonic() - t0) * 1000)}
+
+
 # ---------------------------------------------------------------- health / warm-up
 @app.get("/health")
 async def health():
     return {"device": DEVICE, "gpu": torch.cuda.get_device_name(0) if DEVICE == "cuda" else "",
-            "loaded": sorted(_models), "whisper": WHISPER_MODEL}
+            "loaded": sorted(_models), "whisper": WHISPER_MODEL if WHISPER_ON else "off"}
 
 
 @app.on_event("startup")
 def warm_up() -> None:
     def work():
         try:
-            _whisper().transcribe(np.zeros(16000, dtype=np.float32), language="bn", beam_size=1)
+            if WHISPER_ON:
+                _whisper().transcribe(np.zeros(16000, dtype=np.float32), language="bn", beam_size=1)
         except Exception as exc:
             print("whisper warm-up failed:", exc)
+        if os.environ.get("RAG_PRELOAD", "1") == "1":      # load embedder + reranker now, not on the first call
+            try:
+                embed_texts(["warm up"])
+                rerank_scores("warm up", ["warm up"])
+            except Exception as exc:
+                print("RAG warm-up failed:", exc)
         for voice in ("mms", "parler") if PRELOAD_PARLER else ("mms",):
             try:
                 _tts_pcm("জি, বলছি।", voice, "")

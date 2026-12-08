@@ -114,3 +114,26 @@ CREATE TABLE IF NOT EXISTS cdr_records (
     cdr_date TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+-- 9. Knowledge base for the AI agent (RAG): documents and their searchable chunks
+CREATE TABLE IF NOT EXISTS kb_documents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kb TEXT NOT NULL DEFAULT 'default',
+    title TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'text',
+    chars INTEGER NOT NULL DEFAULT 0,
+    chunk_count INTEGER NOT NULL DEFAULT 0,
+    embed_model TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS kb_chunks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    doc_id INTEGER NOT NULL REFERENCES kb_documents(id) ON DELETE CASCADE,
+    kb TEXT NOT NULL DEFAULT 'default',
+    seq INTEGER NOT NULL DEFAULT 0,
+    text TEXT NOT NULL,
+    embedding BLOB
+);
+
+CREATE INDEX IF NOT EXISTS idx_kb_chunks_kb ON kb_chunks (kb);

@@ -111,3 +111,25 @@ CREATE TABLE IF NOT EXISTS cdr_records (
     cdr_date          TIMESTAMPTZ,
     created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE TABLE IF NOT EXISTS kb_documents (
+    id           SERIAL PRIMARY KEY,
+    kb           TEXT NOT NULL DEFAULT 'default',
+    title        TEXT NOT NULL,
+    source       TEXT NOT NULL DEFAULT 'text',
+    chars        INTEGER NOT NULL DEFAULT 0,
+    chunk_count  INTEGER NOT NULL DEFAULT 0,
+    embed_model  TEXT NOT NULL DEFAULT '',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS kb_chunks (
+    id         SERIAL PRIMARY KEY,
+    doc_id     INTEGER NOT NULL REFERENCES kb_documents(id) ON DELETE CASCADE,
+    kb         TEXT NOT NULL DEFAULT 'default',
+    seq        INTEGER NOT NULL DEFAULT 0,
+    text       TEXT NOT NULL,
+    embedding  BYTEA
+);
+
+CREATE INDEX IF NOT EXISTS kb_chunks_kb_idx ON kb_chunks (kb);

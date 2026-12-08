@@ -1083,8 +1083,9 @@ def settings():
             db.set_setting("AI_GREETING_ON", "1" if request.form.get("AI_GREETING_ON") else "0")
             if request.form.get("AI_OPENAI_API_KEY"):
                 db.set_setting("OPENAI_API_KEY", request.form.get("AI_OPENAI_API_KEY").strip())
-            if request.form.get("AI_GEMINI_API_KEY"):
-                db.set_setting("GEMINI_API_KEY", request.form.get("AI_GEMINI_API_KEY").strip())
+            gemini_key = next((v.strip() for v in request.form.getlist("AI_GEMINI_API_KEY") if v.strip()), "")
+            if gemini_key:
+                db.set_setting("GEMINI_API_KEY", gemini_key)
             if request.form.get("ELEVENLABS_API_KEY"):
                 db.set_setting("ELEVENLABS_API_KEY", request.form.get("ELEVENLABS_API_KEY").strip())
             if request.form.get("AI_LOCAL_TOKEN"):
@@ -1124,6 +1125,7 @@ def settings():
         gemini_voices=GEMINI_VOICES,
         ai=_ai_form_values(),
         realtime_voices=__import__("realtime_agent").REALTIME_VOICES,
+        live_voices=__import__("gemini_live_agent").LIVE_VOICES,
         sip_ready=call_runner.sip_ready(),
     )
 
@@ -1135,7 +1137,8 @@ def settings():
 AI_SETTING_KEYS = ("AI_BRAIN_PROVIDER", "AI_GEMINI_MODEL", "AI_REALTIME_MODEL", "AI_REALTIME_VOICE", "AI_REALTIME_VOICE_ENGINE", "AI_LLM_MODEL", "AI_TTS_MODEL", "AI_TTS_VOICE", "AI_GREETING",
                    "AI_SYSTEM_PROMPT", "AI_KNOWLEDGE", "AI_SILENCE_MS", "AI_MAX_CALL_SECONDS",
                    "AI_LOCAL_URL", "AI_LOCAL_MODEL", "AI_LOCAL_VOICE", "AI_ELEVENLABS_MODEL", "AI_ELEVENLABS_VOICE",
-                   "AI_GEMINI_TTS_MODEL", "AI_GEMINI_TTS_VOICE")
+                   "AI_GEMINI_TTS_MODEL", "AI_GEMINI_TTS_VOICE",
+                   "AI_LIVE_MODEL", "AI_LIVE_VOICE", "AI_LIVE_LANGUAGE")
 
 
 def _ai_form_values() -> dict:
@@ -1156,6 +1159,7 @@ def _ai_form_values() -> dict:
         "elevenlabs_key_set": bool(cfg.elevenlabs_api_key),
         "AI_ELEVENLABS_MODEL": cfg.elevenlabs_model, "AI_ELEVENLABS_VOICE": cfg.elevenlabs_voice,
         "AI_GEMINI_TTS_MODEL": cfg.gemini_tts_model, "AI_GEMINI_TTS_VOICE": cfg.gemini_tts_voice,
+        "AI_LIVE_MODEL": cfg.live_model, "AI_LIVE_VOICE": cfg.live_voice, "AI_LIVE_LANGUAGE": cfg.live_language,
     }
 
 
@@ -1198,6 +1202,11 @@ def api_ai_test_reply():
         if cfg.brain_provider == "openai_realtime":
             from realtime_agent import realtime_test_reply
             reply, ms = realtime_test_reply(cfg, question)
+        elif cfg.brain_provider == "gemini_live":
+            from gemini_live_agent import live_test_reply
+            out = live_test_reply(cfg, question)
+            return jsonify({"ok": True, "reply": out["reply"] or "(spoke, no transcript)", "ms": out["total_ms"],
+                            "first_audio_ms": out["first_audio_ms"], "searches": out["searches"]})
         else:
             reply, ms = ai_agent.test_reply(cfg, question)
     except Exception as exc:
@@ -1234,6 +1243,107 @@ def fetch_cdr_amarip_route():
 # ---------------------------------------------------------------------------
 # Other pages
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Knowledge base (RAG) for the AI agent
+# ---------------------------------------------------------------------------
+
+def _kb_name(value: str | None = None) -> str:
+    import rag
+    name = re.sub(r"[^a-z0-9_-]+", "-", (value or request.values.get("kb") or "").strip().lower()).strip("-")
+    return name[:40] or db.get_setting("AI_KB", "") or rag.DEFAULT_KB
+
+
+@app.route("/knowledge")
+def knowledge():
+    import rag
+    kb = _kb_name()
+    return render_template(
+        "knowledge.html",
+        kb=kb,
+        kbs=sorted(set(rag.knowledge_bases()) | {kb}),
+        active_kb=db.get_setting("AI_KB", "") or rag.DEFAULT_KB,
+        docs=rag.documents(kb),
+        unembedded=(db.query_one("SELECT COUNT(*) AS n FROM kb_chunks WHERE kb = ? AND embedding IS NULL", (kb,)) or {}).get("n", 0),
+        rag_on=db.get_setting("AI_RAG", "1") != "0",
+        supported=", ".join(rag.SUPPORTED),
+        sip_ready=call_runner.sip_ready(),
+    )
+
+
+@app.route("/knowledge/add", methods=["POST"])
+def knowledge_add():
+    import rag
+    kb = _kb_name()
+    added = 0
+    try:
+        for f in request.files.getlist("files"):
+            if not f or not f.filename:
+                continue
+            if not f.filename.lower().endswith(rag.SUPPORTED):
+                flash(f"{f.filename}: unsupported file type (use {', '.join(rag.SUPPORTED)}).", "error")
+                continue
+            text = rag.extract_text(f.filename, f.read())
+            res = rag.add_document(f.filename, text, kb=kb, source="file")
+            added += 1
+            if res["warning"]:
+                flash(f"{f.filename}: {res['warning']}", "error")
+        text = request.form.get("text", "").strip()
+        if text:
+            title = request.form.get("title", "").strip() or text.splitlines()[0][:60]
+            res = rag.add_document(title, text, kb=kb, source="text")
+            added += 1
+            if res["warning"]:
+                flash(res["warning"], "error")
+    except Exception as exc:
+        flash(f"Could not add the document: {exc}", "error")
+    if added:
+        flash(f"Added {added} document(s) to knowledge base “{kb}”.", "success")
+    return redirect(url_for("knowledge", kb=kb))
+
+
+@app.route("/knowledge/<int:doc_id>/delete", methods=["POST"])
+def knowledge_delete(doc_id: int):
+    import rag
+    rag.delete_document(doc_id)
+    flash("Document deleted.", "success")
+    return redirect(url_for("knowledge", kb=_kb_name()))
+
+
+@app.route("/knowledge/reindex", methods=["POST"])
+def knowledge_reindex():
+    import rag
+    kb = _kb_name()
+    try:
+        n = rag.reindex(kb)
+        flash(f"Re-indexed {n} chunk(s).", "success")
+    except Exception as exc:
+        flash(f"Re-index failed (is the AI server running?): {exc}", "error")
+    return redirect(url_for("knowledge", kb=kb))
+
+
+@app.route("/knowledge/settings", methods=["POST"])
+def knowledge_settings():
+    kb = _kb_name()
+    db.set_setting("AI_KB", kb)
+    db.set_setting("AI_RAG", "1" if request.form.get("AI_RAG") else "0")
+    flash(f"The AI agent now answers from knowledge base “{kb}”.", "success")
+    return redirect(url_for("knowledge", kb=kb))
+
+
+@app.route("/api/knowledge/search", methods=["POST"])
+def api_knowledge_search():
+    import rag
+    data = request.get_json(silent=True) or {}
+    query = str(data.get("query") or "").strip()
+    if not query:
+        return jsonify({"error": "Type a question first."}), 400
+    try:
+        return jsonify(rag.search(query, kb=_kb_name(data.get("kb")), top_k=int(data.get("top_k") or 4),
+                                  use_reranker=data.get("rerank", True) is not False))
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+
 
 @app.route("/bangla-guide")
 def bangla_guide():

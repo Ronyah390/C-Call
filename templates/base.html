@@ -24,6 +24,8 @@
          href="{{ url_for('analytics') }}"><i class="ti ti-chart-bar"></i> Analytics</a>
       <a class="nav-link {% if request.endpoint == 'ecommerce' %}active{% endif %}"
          href="{{ url_for('ecommerce') }}"><i class="ti ti-shopping-cart"></i> Ecommerce</a>
+      <a class="nav-link {% if request.endpoint == 'knowledge' %}active{% endif %}"
+         href="{{ url_for('knowledge') }}"><i class="ti ti-books"></i> Knowledge</a>
       <a class="nav-link {% if request.endpoint == 'bangla_guide' %}active{% endif %}"
          href="{{ url_for('bangla_guide') }}"><i class="ti ti-help-circle"></i> Bangla Guide</a>
       <a class="nav-link {% if request.endpoint == 'settings' %}active{% endif %}"
