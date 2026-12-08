@@ -227,6 +227,8 @@ class IvrCall:
         self._digits_pressed = 0
         self.cancel_requested = False
         self._transfer_target = ""
+        self._dialog = None              # [cseq, To, contact] once answered: lets abort() send BYE
+        self._ringing = None             # (cseq, branch) while the INVITE is pending: lets abort() CANCEL
 
     # --- low level ---------------------------------------------------------
 
@@ -243,7 +245,7 @@ class IvrCall:
     def _send(self, message: str, addr=None) -> None:
         self.sock.sendto(message.encode(), addr or (self.server, self.port))
 
-    def _recv_until(self, predicate, timeout: float):
+    def _recv_until(self, predicate, timeout: float, keepalive: bool = True):
         end = time.time() + timeout
         while time.time() < end:
             # Wait in chunks of 5 seconds to allow sending NAT keep-alives
@@ -257,6 +259,8 @@ class IvrCall:
                 if predicate(text):
                     return text
             except socket.timeout:
+                if not keepalive:
+                    continue
                 # Send CRLF keep-alive to keep the NAT pinhole open
                 try:
                     self.sock.sendto(b"\r\n\r\n", (self.server, self.port))
@@ -283,6 +287,33 @@ class IvrCall:
         self._seq += 1
         ev = Event(type=type_, at_offset_ms=self._ms_since_answer(), **kw)
         self.on_event(ev)
+
+    def abort(self) -> None:
+        """Best-effort hang-up from any thread (error path, app shutdown): BYE an answered call or CANCEL a
+        ringing one. Sends only — no waiting — so it is safe while another thread owns the socket."""
+        try:
+            if self._dialog:
+                cseq, to_header, contact_uri = self._dialog
+                self._dialog = None
+                crlf = "\r\n"
+                bye = crlf.join([
+                    f"BYE {contact_uri} SIP/2.0",
+                    f"Via: SIP/2.0/UDP {self.local_ip}:{self.local_port};rport;branch=z9hG4bK{_token()}",
+                    "Max-Forwards: 70",
+                    f'From: "IVR" <sip:{self.user}@{self.domain}>;tag={self.from_tag}',
+                    f"To: {to_header}",
+                    f"Call-ID: {self.call_id}",
+                    f"CSeq: {cseq + 50} BYE",
+                    "Content-Length: 0", "", "",
+                ])
+                for _ in range(2):
+                    self._send(bye)
+            elif self._ringing:
+                cseq, branch = self._ringing
+                self._ringing = None
+                self._cancel_invite(cseq, branch)
+        except Exception:
+            pass
 
     def request_cancel(self) -> None:
         self.cancel_requested = True
@@ -349,6 +380,24 @@ class IvrCall:
         if auth:
             message += f"{auth_header}: {auth}\r\n"
         return message + f"Content-Length: {len(sdp)}\r\n\r\n{sdp}"
+
+    def _cancel_invite(self, cseq, branch) -> None:
+        """CANCEL a ringing INVITE (same Via branch, Call-ID, From, To and CSeq number)."""
+        try:
+            crlf = "\r\n"
+            self._send(crlf.join([
+                f"CANCEL sip:{self.target}@{self.domain} SIP/2.0",
+                f"Via: SIP/2.0/UDP {self.local_ip}:{self.local_port};rport;branch={branch}",
+                "Max-Forwards: 70",
+                f'From: "IVR" <sip:{self.user}@{self.domain}>;tag={self.from_tag}',
+                f"To: <sip:{self.target}@{self.domain}>",
+                f"Call-ID: {self.call_id}",
+                f"CSeq: {cseq} CANCEL",
+                "Content-Length: 0",
+                "", "",
+            ]))
+        except Exception:
+            pass
 
     def _ack(self, cseq, to_header, branch, request_uri=None) -> None:
         request_uri = request_uri or f"sip:{self.target}@{self.domain}"
@@ -920,18 +969,56 @@ class IvrCall:
             final_reply = None
             fallback_ip, fallback_port = None, None
             end = time.time() + self.invite_timeout
+            # SIP over UDP: until the server answers anything, resend the same INVITE (RFC 3261 timer A:
+            # 0.5 s, 1 s, 2 s, 4 s, 4 s … for up to 32 s). Without this one lost packet = a phone that rings
+            # while the app hears nothing.
+            heard_anything = False
+            retx_interval, next_retx, retx_until = 0.5, time.time() + 0.5, time.time() + 32
+            next_keepalive = time.time() + 5
             while time.time() < end:
-                reply = self._recv_until(lambda r: _status(r).startswith("SIP/2.0 "),
-                                          max(0.1, end - time.time()))
+                if self.cancel_requested:
+                    if heard_anything:
+                        self._cancel_invite(cseq, branch)
+                    result.status, result.sip_final_status = "canceled", "canceled while ringing"
+                    self._emit("hangup", detail="canceled while ringing")
+                    return result
+                wait = end - time.time()
+                if not heard_anything:
+                    wait = min(wait, max(0.05, next_retx - time.time()))
+                wait = min(wait, 1.0)                     # stay responsive to the Hang up button
+                reply = self._recv_until(lambda r: _status(r).startswith("SIP/2.0 "), max(0.05, wait),
+                                         keepalive=False)
+                if time.time() >= next_keepalive:         # keep the NAT pinhole open during a long ring
+                    next_keepalive = time.time() + 5
+                    try:
+                        self.sock.sendto(b"\r\n\r\n", (self.server, self.port))
+                    except Exception:
+                        pass
                 if not reply:
-                    break
+                    if not heard_anything and time.time() >= next_retx:
+                        if time.time() > retx_until:
+                            break                         # timer B: the server never answered
+                        self._send(message)
+                        self._emit("sip_retransmit", detail=f"INVITE resent after {retx_interval:g} s")
+                        retx_interval = min(retx_interval * 2, 4.0)
+                        next_retx = time.time() + retx_interval
+                    continue
+                if _header(reply, "Call-ID") and _header(reply, "Call-ID") != self.call_id:
+                    continue                              # a stray reply for another dialog
+                if _header(reply, "CSeq").split(" ")[0] == str(cseq):
+                    heard_anything = True                 # the current INVITE arrived: stop resending
+                    self._ringing = (cseq, branch)
                 line = _status(reply)
+                if not line.startswith("SIP/2.0 2") and _header(reply, "CSeq").split(" ")[0] != str(cseq):
+                    continue                              # late duplicate for an earlier INVITE
                 if line.startswith(("SIP/2.0 100", "SIP/2.0 180", "SIP/2.0 183")):
                     ip, port = _parse_sdp_audio(reply)
                     if ip:
                         fallback_ip, fallback_port = ip, port
                     continue
                 if line.startswith(("SIP/2.0 401", "SIP/2.0 407")):
+                    if _header(reply, "CSeq").split(" ")[0] != str(cseq):
+                        continue                          # retransmitted challenge we already answered
                     params, is_proxy = _parse_challenge(reply)
                     self._ack(cseq, _header(reply, "To"), branch)
                     cseq += 1
@@ -941,10 +1028,16 @@ class IvrCall:
                     )
                     self._send(message)
                     branch = self._last_branch
+                    heard_anything = False                # the new INVITE needs its own retransmissions
+                    retx_interval, next_retx, retx_until = 0.5, time.time() + 0.5, time.time() + 32
                     continue
                 final_reply = reply
+                self._ringing = None
                 break
 
+            if not final_reply and heard_anything:
+                self._ringing = None
+                self._cancel_invite(cseq, branch)         # stop the phone ringing on our timeout
             result.ring_seconds = int(time.monotonic() - ring_start)
             if not final_reply:
                 result.status, result.sip_final_status = "no_answer", "timeout"
@@ -970,6 +1063,7 @@ class IvrCall:
             to_header = _header(final_reply, "To")
             contact_uri = _sip_uri(_header(final_reply, "Contact")) or f"sip:{self.target}@{self.domain}"
             self._ack(cseq, to_header, branch, contact_uri)
+            self._dialog = [cseq, to_header, contact_uri]     # so any exit path can still send BYE
             remote_ip, remote_port = _parse_sdp_audio(final_reply)
             if not remote_ip:
                 remote_ip, remote_port = fallback_ip, fallback_port
@@ -1015,6 +1109,7 @@ class IvrCall:
                             self._emit("bridge_failed", detail=result.error)
 
             cseq += 1
+            self._dialog = None
             self._hangup(cseq, to_header, contact_uri)
             self._emit("hangup")
             result.talk_seconds = int(time.monotonic() - talk_start)
@@ -1025,6 +1120,7 @@ class IvrCall:
             result.status = result.status if result.status != "failed" else "failed"
             result.error = str(exc)
             self._emit("error", detail=str(exc))
+            self.abort()        # never leave an answered call open at the provider (it blocks the line)
             return result
         finally:
             result.total_seconds = int(time.monotonic() - started)

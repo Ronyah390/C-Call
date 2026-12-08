@@ -25,6 +25,14 @@ from ai_agent import AgentConfig, AgentSession, Resampler, decode_g711, pcm16_to
 
 LIVE_URL = ("wss://generativelanguage.googleapis.com/ws/"
             "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={key}")
+# Models that accept the Live WebSocket, with what we measured on a Bangla booking dialog (first audio after a turn).
+LIVE_MODELS = (
+    ("gemini-4-live", "fastest (~0.4 s), best at booking — recommended"),
+    ("gemini-3.8-live", "stable (~0.7 s)"),
+    ("gemini-2.5-flash-native-audio-preview-12-2025", "native-audio preview, most natural voice (~1.1 s)"),
+    ("gemini-2.5-flash-native-audio-preview-09-2025", "older native-audio preview"),
+    ("gemini-3.1-flash-live-preview", "preview — skipped slot checks in tests"),
+)
 LIVE_VOICES = ("Kore", "Zephyr", "Puck", "Charon", "Fenrir", "Leda", "Orus", "Aoede")
 
 _VOICE_RULES = (
@@ -85,24 +93,35 @@ def search_filler_clips(cfg: AgentConfig) -> list[bytes]:
     return clips
 
 
-def live_instructions(cfg: AgentConfig, use_tool: bool) -> str:
+def call_context(cfg: AgentConfig, caller_phone: str = "", call_id: int | None = None) -> dict:
+    """Per-call state shared by the tools: which features are on, who is calling, the slot-hold key."""
+    import booking
+    use_booking = cfg.booking and bool(booking.doctors(cfg.kb, active_only=True))
+    return {"business": cfg.kb, "caller_phone": caller_phone, "call_id": call_id,
+            "hold_ref": booking.new_hold_ref(), "rag": _rag_ready(cfg), "booking": use_booking}
+
+
+def live_instructions(cfg: AgentConfig, ctx: dict) -> str:
     prompt = cfg.system_prompt.strip()
     if cfg.knowledge.strip():
         prompt += ("\n\nALWAYS-TRUE BUSINESS FACTS (use for questions about the business):\n"
                    + cfg.knowledge.strip())
     prompt += _VOICE_RULES
-    if use_tool:
+    if ctx.get("rag"):
         prompt += _RAG_RULES
+    if ctx.get("booking"):
+        import booking
+        prompt += booking.agent_instructions(cfg.kb, ctx.get("caller_phone", ""))
     return prompt
 
 
-def _tools(use_tool: bool) -> list:
+def _tools(ctx: dict) -> list:
     decls = [{
         "name": "end_call",
         "description": "Hang up the phone call. Call this only after you have said goodbye.",
         "behavior": "BLOCKING",
     }]
-    if use_tool:
+    if ctx.get("rag"):
         decls.insert(0, {
             "name": "search_knowledge",
             "description": ("Search the business knowledge base (documents about services, prices, doctors, "
@@ -115,6 +134,9 @@ def _tools(use_tool: bool) -> list:
                 "required": ["query"],
             },
         })
+    if ctx.get("booking"):
+        import booking
+        decls[:0] = [{**d, "behavior": "BLOCKING"} for d in booking.TOOL_DECLARATIONS]
     return [{"functionDeclarations": decls}]
 
 
@@ -128,15 +150,15 @@ def _rag_ready(cfg: AgentConfig) -> bool:
         return False
 
 
-def setup_message(cfg: AgentConfig, use_tool: bool, transcribe_input: bool = True) -> dict:
+def setup_message(cfg: AgentConfig, ctx: dict, transcribe_input: bool = True) -> dict:
     speech: dict = {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": cfg.live_voice or "Kore"}}}
     if cfg.live_language.strip():
         speech["languageCode"] = cfg.live_language.strip()
     setup: dict = {
         "model": f"models/{cfg.live_model}",
         "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": speech},
-        "systemInstruction": {"parts": [{"text": live_instructions(cfg, use_tool)}]},
-        "tools": _tools(use_tool),
+        "systemInstruction": {"parts": [{"text": live_instructions(cfg, ctx)}]},
+        "tools": _tools(ctx),
         "outputAudioTranscription": {},
         "realtimeInputConfig": {
             "automaticActivityDetection": {
@@ -146,12 +168,20 @@ def setup_message(cfg: AgentConfig, use_tool: bool, transcribe_input: bool = Tru
             "activityHandling": "START_OF_ACTIVITY_INTERRUPTS" if cfg.barge_in else "NO_INTERRUPTION",
         },
     }
+    # Fast turn-taking: notice the caller's first syllable at once (barge-in) and end their turn as soon as
+    # the silence window has passed.
+    vad = setup["realtimeInputConfig"]["automaticActivityDetection"]
+    vad["startOfSpeechSensitivity"] = "START_SENSITIVITY_HIGH"
+    vad["endOfSpeechSensitivity"] = "END_SENSITIVITY_HIGH"
+    if "2.5" in cfg.live_model:
+        # The 2.5 native-audio models think before speaking unless told not to: that is ~1-3 s of silence.
+        setup["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 0}
     if transcribe_input:
         setup["inputAudioTranscription"] = {}
     return {"setup": setup}
 
 
-def run_tool(cfg: AgentConfig, name: str, args: dict) -> tuple[dict, str]:
+def run_tool(cfg: AgentConfig, name: str, args: dict, ctx: dict) -> tuple[dict, str]:
     """Execute one function call. Returns (response object, log line)."""
     if name == "search_knowledge":
         query = str((args or {}).get("query") or "").strip()
@@ -164,16 +194,23 @@ def run_tool(cfg: AgentConfig, name: str, args: dict) -> tuple[dict, str]:
         except Exception as exc:
             context, mode, ms = "", f"error: {exc}", 0
         result = context or "No matching information was found in the knowledge base."
-        return {"result": result}, f"{query} → {len(context)} chars ({mode}, {ms} ms)"
+        return {"result": result}, f"search: {query} → {len(context)} chars ({mode}, {ms} ms)"
     if name == "end_call":
         return {"result": "ok"}, "end_call"
+    import booking
+    if name in booking.TOOL_NAMES:
+        result = booking.run_tool(name, args, ctx)
+        brief = {k: result[k] for k in ("status", "error", "when", "serial", "note") if result.get(k)}
+        if "slots" in result:
+            brief["slots"] = [s["label"] for s in result["slots"]]
+        return result, f"{name} {json.dumps(args, ensure_ascii=False)} → {json.dumps(brief, ensure_ascii=False)}"
     return {"error": f"unknown function {name}"}, f"unknown function {name}"
 
 
-def _connect(cfg: AgentConfig, use_tool: bool, transcribe_input: bool = True, timeout: float = 15):
+def _connect(cfg: AgentConfig, ctx: dict, transcribe_input: bool = True, timeout: float = 15):
     ws = websocket.create_connection(LIVE_URL.format(key=cfg.gemini_api_key), timeout=timeout,
                                      enable_multithread=True)
-    ws.send(json.dumps(setup_message(cfg, use_tool, transcribe_input)))
+    ws.send(json.dumps(setup_message(cfg, ctx, transcribe_input)))
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         raw = ws.recv()
@@ -201,7 +238,9 @@ class GeminiLiveSession(AgentSession):
         self.ws: websocket.WebSocket | None = None
         self._connect_thread: threading.Thread | None = None
         self._connect_error = ""
-        self._use_tool = False
+        self.caller_phone = ""                # set by call_runner before prepare()
+        self.db_call_id: int | None = None
+        self.ctx: dict = {}
         self._resampler: Resampler | None = None
         self._resampler_rate = 0
         self._heard = ""                      # caller words of the current turn (input transcription)
@@ -214,15 +253,15 @@ class GeminiLiveSession(AgentSession):
 
     # -- connection (runs while the phone rings) -----------------------------
     def prepare(self) -> None:
-        self._use_tool = _rag_ready(self.cfg)
-        if self._use_tool and self.cfg.fillers:
+        self.ctx = call_context(self.cfg, self.caller_phone, self.db_call_id)
+        if (self.ctx["rag"] or self.ctx["booking"]) and self.cfg.fillers:
             def fillers():
                 self._search_fillers = search_filler_clips(self.cfg)
             threading.Thread(target=fillers, daemon=True).start()
 
         def connect():
             try:
-                self.ws = _connect(self.cfg, self._use_tool)
+                self.ws = _connect(self.cfg, self.ctx)
             except websocket.WebSocketBadStatusException as exc:
                 self._connect_error = f"HTTP {exc.status_code}: {exc}"
             except Exception as exc:
@@ -270,19 +309,25 @@ class GeminiLiveSession(AgentSession):
         self._enqueue(self._search_fillers[i], self._speaking_gen)
 
     def _handle_tool_calls(self, calls: list, call) -> None:
-        if any(fc.get("name") == "search_knowledge" for fc in calls):
+        import booking
+        # Lookups that take a moment get an instant "জি, দেখছি…" so the caller never hears silence.
+        if any(fc.get("name") == "search_knowledge" or fc.get("name") in booking.SLOW_TOOLS for fc in calls):
             self._play_search_filler()
 
         def work():
             responses = []
             for fc in calls:
                 t0 = time.monotonic()
-                response, log = run_tool(self.cfg, fc.get("name", ""), fc.get("args") or {})
-                if fc.get("name") == "end_call":
+                name = fc.get("name", "")
+                response, log = run_tool(self.cfg, name, fc.get("args") or {}, self.ctx)
+                ms = int((time.monotonic() - t0) * 1000)
+                if name == "end_call":
                     self._end_requested = True
+                elif name in ("book_appointment", "cancel_appointment"):
+                    call._emit("ai_booking", detail=log, response_ms=ms)
                 else:
-                    call._emit("ai_search", detail=log, response_ms=int((time.monotonic() - t0) * 1000))
-                responses.append({"id": fc.get("id", ""), "name": fc.get("name", ""), "response": response})
+                    call._emit("ai_tool", detail=log, response_ms=ms)
+                responses.append({"id": fc.get("id", ""), "name": name, "response": response})
             self._send({"toolResponse": {"functionResponses": responses}})
         threading.Thread(target=work, daemon=True).start()
 
@@ -413,52 +458,66 @@ class GeminiLiveSession(AgentSession):
                 pass
             send_thread.join(timeout=1)
             recv_thread.join(timeout=2)
+            if self.ctx.get("hold_ref"):
+                import booking
+                booking.release_holds(self.ctx["hold_ref"])    # unconfirmed slot holds are freed at hang-up
 
 
-def live_test_reply(cfg: AgentConfig, user_text: str, wav_path: str | None = None) -> dict:
-    """Ask Gemini Live one typed question (Settings → Ask) and collect what it says.
+def live_conversation(cfg: AgentConfig, turns: list[str], caller_phone: str = "",
+                      wav_path: str | None = None) -> dict:
+    """Typed multi-turn conversation with Gemini Live over one session (tests, Settings → Ask).
 
-    Returns {"reply", "first_audio_ms", "total_ms", "searches": [...], "audio_seconds"}; when wav_path is
-    given the spoken answer is also saved there (24 kHz WAV) so it can be played back.
+    Each caller turn is sent after the agent finished the previous answer; tool calls (knowledge search,
+    booking) run exactly as in a phone call. Returns {"connect_ms", "turns": [{"caller", "agent",
+    "first_audio_ms", "total_ms", "tools"}]}; with wav_path the whole spoken side is saved as a WAV.
     """
-    use_tool = _rag_ready(cfg)
+    ctx = call_context(cfg, caller_phone)
     t0 = time.monotonic()
-    ws = _connect(cfg, use_tool, transcribe_input=False, timeout=30)
+    ws = _connect(cfg, ctx, transcribe_input=False, timeout=30)
     connect_ms = int((time.monotonic() - t0) * 1000)
-    t0 = time.monotonic()                 # answer timing starts after the connection (calls connect while ringing)
-    pcm = bytearray()
-    rate = 24000
-    reply, searches = "", []
-    first_audio = None
+    pcm, rate, out = bytearray(), 24000, []
     try:
-        ws.settimeout(45)
-        ws.send(json.dumps({"clientContent": {"turns": [{"role": "user", "parts": [{"text": user_text}]}],
-                                              "turnComplete": True}}))
-        while True:
-            msg = json.loads(ws.recv())
-            sc = msg.get("serverContent")
-            if sc:
-                for part in (sc.get("modelTurn") or {}).get("parts") or []:
-                    blob = part.get("inlineData") or {}
-                    if blob.get("data"):
-                        first_audio = first_audio or time.monotonic()
-                        rate = _rate_of(blob.get("mimeType", ""))
-                        pcm += base64.b64decode(blob["data"])
-                reply += (sc.get("outputTranscription") or {}).get("text", "")
-                if sc.get("turnComplete"):
-                    break
-            elif "toolCall" in msg:
-                responses = []
-                for fc in (msg["toolCall"] or {}).get("functionCalls") or []:
-                    t1 = time.monotonic()
-                    response, log = run_tool(cfg, fc.get("name", ""), fc.get("args") or {})
-                    searches.append({"call": log, "ms": int((time.monotonic() - t1) * 1000)})
-                    responses.append({"id": fc.get("id", ""), "name": fc.get("name", ""), "response": response})
-                ws.send(json.dumps({"toolResponse": {"functionResponses": responses}}))
-            elif "error" in msg:
-                raise RuntimeError(json.dumps(msg["error"])[:300])
+        ws.settimeout(60)
+        for text in turns:
+            t0 = time.monotonic()
+            first_audio, reply, tools = None, "", []
+            ws.send(json.dumps({"clientContent": {"turns": [{"role": "user", "parts": [{"text": text}]}],
+                                                  "turnComplete": True}}))
+            while True:
+                raw = ws.recv()
+                if not raw:
+                    raise RuntimeError("Gemini closed the connection")
+                msg = json.loads(raw)
+                sc = msg.get("serverContent")
+                if sc:
+                    for part in (sc.get("modelTurn") or {}).get("parts") or []:
+                        blob = part.get("inlineData") or {}
+                        if blob.get("data"):
+                            first_audio = first_audio or time.monotonic()
+                            rate = _rate_of(blob.get("mimeType", ""))
+                            pcm += base64.b64decode(blob["data"])
+                    reply += (sc.get("outputTranscription") or {}).get("text", "")
+                    if sc.get("turnComplete"):
+                        break
+                elif "toolCall" in msg:
+                    responses = []
+                    for fc in (msg["toolCall"] or {}).get("functionCalls") or []:
+                        t1 = time.monotonic()
+                        response, log = run_tool(cfg, fc.get("name", ""), fc.get("args") or {}, ctx)
+                        tools.append({"call": log, "ms": int((time.monotonic() - t1) * 1000),
+                                      "at_ms": int((t1 - t0) * 1000)})
+                        responses.append({"id": fc.get("id", ""), "name": fc.get("name", ""), "response": response})
+                    ws.send(json.dumps({"toolResponse": {"functionResponses": responses}}))
+                elif "error" in msg:
+                    raise RuntimeError(json.dumps(msg["error"])[:300])
+            out.append({"caller": text, "agent": reply.strip(), "tools": tools,
+                        "first_audio_ms": int((first_audio - t0) * 1000) if first_audio else None,
+                        "total_ms": int((time.monotonic() - t0) * 1000)})
     finally:
         ws.close()
+        if ctx.get("hold_ref"):
+            import booking
+            booking.release_holds(ctx["hold_ref"])
     if wav_path and pcm:
         import wave
         with wave.open(wav_path, "wb") as w:
@@ -466,7 +525,12 @@ def live_test_reply(cfg: AgentConfig, user_text: str, wav_path: str | None = Non
             w.setsampwidth(2)
             w.setframerate(rate)
             w.writeframes(bytes(pcm))
-    return {"reply": reply.strip(), "searches": searches, "connect_ms": connect_ms,
-            "first_audio_ms": int((first_audio - t0) * 1000) if first_audio else None,
-            "total_ms": int((time.monotonic() - t0) * 1000),
-            "audio_seconds": round(len(pcm) / 2 / rate, 1)}
+    return {"connect_ms": connect_ms, "turns": out}
+
+
+def live_test_reply(cfg: AgentConfig, user_text: str, wav_path: str | None = None) -> dict:
+    """One typed question (Settings → Ask): {"reply", "first_audio_ms", "total_ms", "searches", "connect_ms"}."""
+    res = live_conversation(cfg, [user_text], wav_path=wav_path)
+    turn = res["turns"][0]
+    return {"reply": turn["agent"], "searches": turn["tools"], "connect_ms": res["connect_ms"],
+            "first_audio_ms": turn["first_audio_ms"], "total_ms": turn["total_ms"]}

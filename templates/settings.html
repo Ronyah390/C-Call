@@ -203,32 +203,51 @@
         <div class="sc-header">
           <div class="sc-icon"><i class="ti ti-robot"></i></div>
           <div>
-            <div class="sc-title">AI Voice Agent (OpenRouter)</div>
-            <div class="sc-sub">Caller audio → AI model (hears + replies) → Fish Audio voice → caller, streamed sentence by sentence.</div>
+            <div class="sc-title">AI Voice Agent</div>
+            <div class="sc-sub">Answers calls, answers questions from your knowledge base and books appointments.</div>
           </div>
         </div>
         <div class="sc-body">
-          <div class="form-group fg">
-            <label class="form-label">Ears + brain (hears the caller and writes the reply)</label>
-            <select class="form-select" name="AI_BRAIN_PROVIDER" id="ai-brain-provider">
-              <option value="openai_realtime" {{ 'selected' if ai.AI_BRAIN_PROVIDER == 'openai_realtime' }}>OpenAI Realtime — speech-to-speech, fastest (paid)</option>
-              <option value="gemini" {{ 'selected' if ai.AI_BRAIN_PROVIDER == 'gemini' }}>Google Gemini — free API key + Fish voice</option>
+          <input type="hidden" name="AI_BRAIN_PROVIDER" id="ai-brain-value" value="{{ ai.AI_BRAIN_PROVIDER or 'gemini_live' }}">
+          <div class="mode-pick" role="radiogroup" aria-label="How the agent talks">
+            <label class="mode-opt">
+              <input type="radio" name="_ai_mode" value="gemini_live">
+              <span class="mode-name"><i class="ti ti-wave-sine"></i> Gemini Live audio</span>
+              <span class="mode-desc">Hears, thinks and speaks on one WebSocket. Only needs a Gemini API key. Fastest replies and books appointments.</span>
+            </label>
+            <label class="mode-opt">
+              <input type="radio" name="_ai_mode" value="local">
+              <span class="mode-name"><i class="ti ti-cpu"></i> Local model</span>
+              <span class="mode-desc">Hishab hearing and Nemotron brain on your own GPU. You choose who speaks the replies.</span>
+            </label>
+            <label class="mode-opt">
+              <input type="radio" name="_ai_mode" value="other">
+              <span class="mode-name"><i class="ti ti-cloud"></i> Other cloud</span>
+              <span class="mode-desc">OpenAI Realtime, Gemini text with Fish voice, or OpenRouter.</span>
+            </label>
+          </div>
+          <div class="form-group fg js-ai-other">
+            <label class="form-label">Cloud provider</label>
+            <select class="form-select" id="ai-brain-provider">
+              <option value="openai_realtime" {{ 'selected' if ai.AI_BRAIN_PROVIDER == 'openai_realtime' }}>OpenAI Realtime — speech-to-speech (paid)</option>
+              <option value="gemini" {{ 'selected' if ai.AI_BRAIN_PROVIDER == 'gemini' }}>Google Gemini text + Fish voice</option>
               <option value="openrouter" {{ 'selected' if ai.AI_BRAIN_PROVIDER == 'openrouter' }}>OpenRouter — needs at least $0.50 credit for audio</option>
-              <option value="local" {{ 'selected' if ai.AI_BRAIN_PROVIDER == 'local' }}>Own GPU server — Hishab hearing + Nemotron E4B brain (local, fastest)</option>
-              <option value="gemini_live" {{ 'selected' if ai.AI_BRAIN_PROVIDER == 'gemini_live' }}>Gemini Live — native audio: hears, thinks + speaks on one WebSocket (Gemini API key)</option>
             </select>
           </div>
           <div class="form-row js-ai-live">
             <div class="form-group fg">
-              <label class="form-label">Gemini API Key</label>
+              <label class="form-label">Gemini API key</label>
               <input class="form-input" type="password" name="AI_GEMINI_API_KEY"
                      placeholder="{{ '••••••••  (saved — leave blank to keep)' if ai.gemini_key_set else 'AIza…' }}">
-              <div class="field-note"><i class="ti ti-info-circle"></i> aistudio.google.com → Get API key. Same key as TTS Providers → Gemini.</div>
+              <div class="field-note"><i class="ti ti-info-circle"></i> Get one at aistudio.google.com → Get API key. This is all Gemini Live needs.</div>
             </div>
             <div class="form-group fg">
               <label class="form-label">Live model</label>
-              <input class="form-input" name="AI_LIVE_MODEL" value="{{ ai.AI_LIVE_MODEL }}" placeholder="gemini-4-live">
-              <div class="field-note">gemini-4-live (newest) · gemini-3.8-live (stable)</div>
+              <select class="form-select" name="AI_LIVE_MODEL">
+                {% for m, note in live_models %}<option value="{{ m }}" {{ 'selected' if ai.AI_LIVE_MODEL == m }}>{{ m }} — {{ note }}</option>{% endfor %}
+                {% if ai.AI_LIVE_MODEL and ai.AI_LIVE_MODEL not in live_models|map('first')|list %}<option value="{{ ai.AI_LIVE_MODEL }}" selected>{{ ai.AI_LIVE_MODEL }}</option>{% endif %}
+              </select>
+              <div class="field-note">Native-audio preview sounds most natural but answers about 1 s later than gemini-4-live.</div>
             </div>
             <div class="form-group fg">
               <label class="form-label">Voice</label>
@@ -256,9 +275,9 @@
               <div class="field-note">Nemotron Bolt E4B = fast (~0.1 s), best rule-following in tests · needs ~4.4 GB VRAM</div>
             </div>
             <div class="form-group fg">
-              <label class="form-label">Who speaks the replies</label>
+              <label class="form-label">Voice (who speaks the replies)</label>
               <select class="form-select" name="AI_LOCAL_VOICE" id="ai-local-voice">
-                <option value="gemini" {{ 'selected' if ai.AI_LOCAL_VOICE == 'gemini' }}>Gemini TTS — Bangla + English, ~0.7 s, uses the Gemini API key</option>
+                <option value="gemini" {{ 'selected' if ai.AI_LOCAL_VOICE == 'gemini' }}>Google TTS (Gemini voice) — Bangla + English, ~0.7 s, Google API key</option>
                 <option value="elevenlabs" {{ 'selected' if ai.AI_LOCAL_VOICE == 'elevenlabs' }}>ElevenLabs — natural Bangla + English, ~0.15 s, paid</option>
                 <option value="fish" {{ 'selected' if ai.AI_LOCAL_VOICE == 'fish' }}>Fish Audio S3 (OpenRouter) — best Bangla voice</option>
                 <option value="openai" {{ 'selected' if ai.AI_LOCAL_VOICE == 'openai' }}>OpenAI voice (gpt-4o-mini-tts) — good, paid</option>
@@ -291,13 +310,28 @@
           </div>
           <div class="form-row js-ai-local js-ai-gemtts">
             <div class="form-group fg">
-              <label class="form-label">Gemini voice model</label>
-              <input class="form-input" name="AI_GEMINI_TTS_MODEL" value="{{ ai.AI_GEMINI_TTS_MODEL }}" placeholder="gemini-3.8-flash-tts">
-              <div class="field-note">Uses the Gemini API key saved in Settings.</div>
+              <label class="form-label">Google API key</label>
+              <input class="form-input" type="password" name="AI_GEMINI_API_KEY"
+                     placeholder="{{ '••••••••  (saved — leave blank to keep)' if ai.gemini_key_set else 'AIza…' }}">
+              <div class="field-note"><i class="ti ti-info-circle"></i> From aistudio.google.com. The same key works for Gemini Live.</div>
             </div>
             <div class="form-group fg">
-              <label class="form-label">Gemini voice name</label>
-              <input class="form-input" name="AI_GEMINI_TTS_VOICE" value="{{ ai.AI_GEMINI_TTS_VOICE }}" placeholder="Kore">
+              <label class="form-label">Google voice model</label>
+              <input class="form-input" name="AI_GEMINI_TTS_MODEL" value="{{ ai.AI_GEMINI_TTS_MODEL }}" placeholder="gemini-3.8-flash-tts">
+            </div>
+            <div class="form-group fg">
+              <label class="form-label">Voice name</label>
+              <select class="form-select" name="AI_GEMINI_TTS_VOICE">
+                {% for v in live_voices %}<option value="{{ v }}" {{ 'selected' if ai.AI_GEMINI_TTS_VOICE == v }}>{{ v }}</option>{% endfor %}
+                {% if ai.AI_GEMINI_TTS_VOICE and ai.AI_GEMINI_TTS_VOICE not in live_voices %}<option value="{{ ai.AI_GEMINI_TTS_VOICE }}" selected>{{ ai.AI_GEMINI_TTS_VOICE }}</option>{% endif %}
+              </select>
+            </div>
+          </div>
+          <div class="form-row js-ai-local js-ai-oaivoice">
+            <div class="form-group fg">
+              <label class="form-label">OpenAI API key (for the OpenAI voice)</label>
+              <input class="form-input" type="password" name="AI_OPENAI_API_KEY"
+                     placeholder="{{ '••••••••  (saved — leave blank to keep)' if ai.openai_key_set else 'sk-…' }}">
             </div>
           </div>
           <div class="form-row js-ai-realtime">
@@ -347,13 +381,13 @@
               <label class="form-label">OpenRouter brain model (must accept audio)</label>
               <input class="form-input" name="AI_LLM_MODEL" value="{{ ai.AI_LLM_MODEL }}">
             </div>
-            <div class="form-group fg">
+            <div class="form-group fg js-ai-fish">
               <label class="form-label">Voice model (TTS)</label>
               <input class="form-input" name="AI_TTS_MODEL" value="{{ ai.AI_TTS_MODEL }}">
             </div>
           </div>
           <div class="form-row">
-            <div class="form-group fg">
+            <div class="form-group fg js-ai-fish">
               <label class="form-label">Voice ID (optional)</label>
               <input class="form-input" name="AI_TTS_VOICE" value="{{ ai.AI_TTS_VOICE }}" placeholder="Fish Audio reference/voice id">
             </div>
@@ -369,7 +403,7 @@
           <label class="form-label" style="display:flex; gap:8px; align-items:center;">
             <input type="checkbox" name="AI_BARGE_IN" value="1" {{ 'checked' if ai.AI_BARGE_IN }}> Let the caller interrupt the AI (barge-in)
           </label>
-          <label class="form-label" style="display:flex; gap:8px; align-items:center;">
+          <label class="form-label js-not-live" style="display:flex; gap:8px; align-items:center;">
             <input type="checkbox" name="AI_FILLERS" value="1" {{ 'checked' if ai.AI_FILLERS }}> Say "জি… / হ্যাঁ… / আচ্ছা…" instantly while the answer is prepared (Fish voice)
           </label>
           <label class="form-label" style="display:flex; gap:8px; align-items:center;">
@@ -471,9 +505,31 @@ if (location.hash) {
   if (btn) btn.click();
 }
 
-// AI brain provider toggle
+// AI mode cards → hidden AI_BRAIN_PROVIDER value
 const aiProv = document.getElementById('ai-brain-provider');
+const aiValue = document.getElementById('ai-brain-value');
+const aiModes = document.querySelectorAll('input[name="_ai_mode"]');
+(() => {
+  const v = aiValue.value;
+  const mode = (v === 'gemini_live' || v === 'local') ? v : 'other';
+  aiModes.forEach(r => { r.checked = r.value === mode; });
+})();
+function currentProvider() {
+  const mode = [...aiModes].find(r => r.checked)?.value || 'gemini_live';
+  return mode === 'other' ? aiProv.value : mode;
+}
+aiModes.forEach(r => r.addEventListener('change', updateAiProv));
 function updateAiProv() {
+  const prov = currentProvider();
+  aiValue.value = prov;
+  document.querySelectorAll('.js-ai-other').forEach(e => e.style.display = ['gemini_live', 'local'].includes(prov) ? 'none' : '');
+  document.querySelectorAll('.js-not-live').forEach(e => e.style.display = prov === 'gemini_live' ? 'none' : '');
+  updateAiProvInner(prov);
+  document.querySelectorAll('.js-ai-oaivoice').forEach(e => e.style.display =
+    prov === 'local' && document.getElementById('ai-local-voice').value === 'openai' ? '' : 'none');
+}
+function updateAiProvInner(provValue) {
+  const aiProv = {value: provValue};
   document.querySelectorAll('.js-ai-gemini').forEach(e => e.style.display = aiProv.value === 'gemini' ? '' : 'none');
   document.querySelectorAll('.js-ai-openrouter').forEach(e => e.style.display = aiProv.value === 'openrouter' ? '' : 'none');
   document.querySelectorAll('.js-ai-realtime').forEach(e => e.style.display = aiProv.value === 'openai_realtime' ? '' : 'none');

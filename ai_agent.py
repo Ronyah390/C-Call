@@ -578,6 +578,7 @@ class AgentConfig:
     max_history_turns: int = 8
     rag: bool = True                          # search the knowledge base (rag.py) during calls
     kb: str = "default"                       # which business knowledge base
+    booking: bool = True                      # appointment booking tools (booking.py) when doctors exist
     live_model: str = DEFAULT_LIVE_MODEL      # Gemini Live model (brain_provider = gemini_live)
     live_voice: str = "Kore"
     live_language: str = ""                   # e.g. bn-IN; blank = model decides

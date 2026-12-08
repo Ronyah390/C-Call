@@ -1,0 +1,545 @@
+{% extends "base.html" %}
+{% block title %}Appointments — C-Call IVR{% endblock %}
+{% block content %}
+<style>
+  /* Appointments: front desk + AI receptionist. Uses the app tokens from style.css. */
+  .ap-head{display:flex;justify-content:space-between;align-items:flex-end;gap:1.5rem;flex-wrap:wrap;margin-bottom:1.4rem;}
+  .ap-head h1{font-family:var(--fh);font-size:clamp(28px,3.4vw,40px);font-weight:800;letter-spacing:-.02em;line-height:1.05;}
+  .ap-head p{color:var(--text2);font-size:14px;margin-top:6px;max-width:60ch;line-height:1.6;}
+  .biz{display:flex;gap:8px;align-items:center;}
+  .biz select,.biz input{min-width:180px;}
+
+  .agent-strip{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:12px 16px;border:1px solid var(--border2);
+    border-radius:12px;background:var(--bg2);margin-bottom:1.4rem;font-size:13.5px;}
+  .agent-strip .dot{width:9px;height:9px;border-radius:50%;background:var(--green);box-shadow:0 0 0 4px rgba(0,214,143,.12);flex:none;}
+  .agent-strip .dot.warn{background:var(--amber);box-shadow:0 0 0 4px rgba(245,166,35,.12);}
+  .agent-strip .who{font-weight:600;}
+  .agent-strip .meta{color:var(--text2);}
+  .agent-strip form{margin:0 0 0 auto;display:flex;gap:10px;align-items:center;}
+  .agent-strip label{display:flex;gap:7px;align-items:center;color:var(--text2);cursor:pointer;}
+  .warn-line{color:var(--amber);display:flex;gap:6px;align-items:center;}
+
+  .ap-layout{display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:1.4rem;align-items:start;}
+  @media (max-width:1100px){.ap-layout{grid-template-columns:1fr;}}
+
+  .ap-tabs{display:flex;gap:4px;border-bottom:1px solid var(--border2);margin-bottom:1.2rem;}
+  .ap-tab{background:none;border:0;color:var(--text2);font:600 14px var(--fb);padding:10px 14px;cursor:pointer;
+    border-bottom:2px solid transparent;margin-bottom:-1px;display:flex;gap:7px;align-items:center;}
+  .ap-tab:hover{color:var(--text);}
+  .ap-tab[aria-selected="true"]{color:var(--text);border-bottom-color:var(--teal);}
+  .ap-tab .n{font-size:11.5px;color:var(--text3);font-weight:500;}
+  .ap-tab:focus-visible,.chip:focus-visible,.slot-btn:focus-visible,.icon-btn:focus-visible{outline:2px solid var(--teal);outline-offset:2px;}
+  .panel[hidden]{display:none;}
+
+  /* Doctors */
+  .toolbar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px;}
+  .toolbar .form-input,.toolbar .form-select{width:auto;flex:1 1 200px;}
+  .chips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px;}
+  .chip{border:1px solid var(--border2);background:transparent;color:var(--text2);border-radius:999px;padding:5px 12px;
+    font:500 12.5px var(--fb);cursor:pointer;}
+  .chip[aria-pressed="true"]{background:var(--teal-dim);color:var(--teal);border-color:var(--teal3);}
+  .doc-list{display:flex;flex-direction:column;border:1px solid var(--border);border-radius:12px;overflow:hidden;}
+  .doc{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) auto auto;gap:18px;align-items:center;
+    padding:14px 16px;background:var(--surface);border-top:1px solid var(--border);}
+  .doc:first-child{border-top:0;}
+  .doc[hidden]{display:none;}
+  .doc.off{opacity:.5;}
+  .doc-name{font-weight:600;font-size:15px;}
+  .doc-sub{color:var(--text2);font-size:12.5px;margin-top:2px;}
+  .dept{display:inline-flex;gap:6px;align-items:center;font-size:12.5px;color:var(--text2);margin-top:5px;}
+  .dept::before{content:"";width:8px;height:8px;border-radius:2px;background:var(--dc,var(--teal));}
+  .exp{font-size:13px;color:var(--text2);line-height:1.5;}
+  .fee{font-size:12.5px;color:var(--text3);margin-top:4px;font-variant-numeric:tabular-nums;}
+  .week{display:grid;grid-template-columns:repeat(7,44px);gap:3px;}
+  .wk{height:42px;border-radius:6px;background:var(--bg2);border:1px solid var(--border);display:flex;flex-direction:column;
+    align-items:center;justify-content:center;font-size:10.5px;color:var(--text3);line-height:1.25;text-align:center;}
+  .wk b{font-size:11px;font-weight:600;color:var(--text3);}
+  .wk.on{background:rgba(0,229,176,.10);border-color:rgba(0,229,176,.28);color:var(--text);}
+  .wk.on b{color:var(--teal);}
+  .wk.today{box-shadow:0 0 0 1px var(--text2);}
+  .row-actions{display:flex;gap:2px;}
+  .icon-btn{background:none;border:0;color:var(--text2);width:34px;height:34px;border-radius:8px;cursor:pointer;font-size:17px;
+    display:inline-flex;align-items:center;justify-content:center;}
+  .icon-btn:hover{background:var(--surface2);color:var(--text);}
+  .icon-btn.danger:hover{color:var(--red);}
+  .icon-btn.call:hover{color:var(--teal);}
+  .empty{padding:2rem;text-align:center;color:var(--text2);border:1px dashed var(--border2);border-radius:12px;}
+  .empty[hidden]{display:none;}
+  .empty .btn-primary,.empty .btn-secondary{margin:12px 4px 0;}
+  @media (max-width:900px){.doc{grid-template-columns:1fr;}.week{grid-template-columns:repeat(7,1fr);}}
+
+  /* Bookings */
+  .day-group{margin-bottom:1.3rem;}
+  .day-title{font-family:var(--fh);font-weight:700;font-size:15px;margin:0 0 8px;display:flex;gap:10px;align-items:baseline;}
+  .day-title span{font-family:var(--fb);font-weight:400;font-size:12.5px;color:var(--text3);}
+  .bk{display:grid;grid-template-columns:78px minmax(0,1fr) minmax(0,1fr) 128px auto;gap:14px;align-items:center;
+    padding:11px 14px;background:var(--surface);border:1px solid var(--border);border-radius:10px;margin-bottom:6px;}
+  .bk-time{font-family:var(--fh);font-weight:700;font-size:15px;font-variant-numeric:tabular-nums;}
+  .bk-who{font-weight:600;}
+  .bk-sub{font-size:12.5px;color:var(--text2);margin-top:2px;font-variant-numeric:tabular-nums;}
+  .bk.cancelled .bk-time,.bk.cancelled .bk-who{text-decoration:line-through;color:var(--text3);}
+  .st{appearance:none;border-radius:999px;padding:5px 12px;font:600 12px var(--fb);border:1px solid var(--border2);
+    background:var(--bg2);color:var(--text);cursor:pointer;width:100%;}
+  .st.booked{color:var(--teal);border-color:var(--teal3);}
+  .st.completed{color:var(--blue);border-color:rgba(59,130,246,.4);}
+  .st.cancelled{color:var(--red);border-color:rgba(255,61,90,.35);}
+  .st.no_show{color:var(--amber);border-color:rgba(245,166,35,.4);}
+  .counts{display:flex;gap:16px;flex-wrap:wrap;font-size:13px;color:var(--text2);margin:2px 0 14px;}
+  .counts b{color:var(--text);font-variant-numeric:tabular-nums;}
+  @media (max-width:800px){.bk{grid-template-columns:70px 1fr;}.bk > :nth-child(n+3){grid-column:2;}}
+
+  /* New booking */
+  .slot-day{font-size:12.5px;color:var(--text2);margin:10px 0 6px;font-weight:600;}
+  .slot-grid{display:flex;flex-wrap:wrap;gap:6px;}
+  .slot-btn{border:1px solid var(--border2);background:var(--bg2);border-radius:8px;padding:7px 11px;cursor:pointer;
+    font:500 13px var(--fb);color:var(--text);font-variant-numeric:tabular-nums;}
+  .slot-btn:hover{border-color:var(--teal3);}
+  .slot-btn[aria-pressed="true"]{background:var(--teal);color:#04120d;border-color:var(--teal);}
+  .picked{margin:14px 0;padding:10px 14px;border-radius:10px;background:var(--teal-dim);border:1px solid var(--teal3);font-size:13.5px;}
+  .picked[hidden]{display:none;}
+
+  /* Call console */
+  .console{position:sticky;top:84px;}
+  .console .card{margin:0;}
+  .console h2{font-family:var(--fh);font-size:17px;font-weight:700;display:flex;gap:8px;align-items:center;}
+  .console h2 i{color:var(--teal);}
+  .console .lead{font-size:13px;color:var(--text2);line-height:1.55;margin:6px 0 14px;}
+  .dial{font-family:var(--fh) !important;font-size:20px !important;letter-spacing:.02em;font-variant-numeric:tabular-nums;}
+  .call-btn{width:100%;justify-content:center;}
+  .recent{margin-top:18px;border-top:1px solid var(--border);padding-top:14px;}
+  .recent h3{font-size:13px;font-weight:600;color:var(--text2);margin-bottom:8px;}
+  .rc{display:flex;justify-content:space-between;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid var(--border);font-size:13px;}
+  .rc:last-child{border-bottom:0;}
+  .rc a{color:var(--text);}
+  .rc .sub{font-size:12px;color:var(--text3);}
+  .live-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--amber);margin-right:6px;animation:pulse 1.2s infinite;}
+  @keyframes pulse{50%{opacity:.25;}}
+  @media (prefers-reduced-motion:reduce){.live-dot{animation:none;}}
+
+  /* Doctor dialog */
+  dialog.doc-dlg{border:1px solid var(--border2);border-radius:16px;background:var(--surface);color:var(--text);
+    width:min(760px,94vw);padding:0;box-shadow:var(--shadow-lg);margin:auto;}
+  dialog.doc-dlg::backdrop{background:rgba(4,6,10,.72);}
+  .dlg-head{display:flex;justify-content:space-between;align-items:center;padding:18px 22px;border-bottom:1px solid var(--border);}
+  .dlg-head h2{font-family:var(--fh);font-size:19px;font-weight:700;}
+  .dlg-body{padding:18px 22px;max-height:70vh;overflow:auto;}
+  .dlg-grid{display:grid;grid-template-columns:1fr 1fr;gap:0 18px;}
+  .dlg-grid .span2{grid-column:1 / -1;}
+  @media (max-width:640px){.dlg-grid{grid-template-columns:1fr;}}
+  .dlg-foot{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:14px 22px;border-top:1px solid var(--border);}
+  .preview-week{margin-top:8px;}
+</style>
+
+<div class="ap-head">
+  <div>
+    <h1>Appointments</h1>
+    <p>Your doctors, their weekly hours and every booking — made at the front desk or by the AI receptionist on a call.</p>
+  </div>
+  <form method="get" action="{{ url_for('appointments_page') }}" class="biz">
+    <select class="form-select" name="kb" aria-label="Business" onchange="this.form.submit()">
+      {% for b in businesses %}<option value="{{ b }}" {{ 'selected' if b == business }}>{{ b }}</option>{% endfor %}
+    </select>
+    <input class="form-input" name="kb" placeholder="New business…" aria-label="New business name"
+           onchange="this.form.querySelector('select').disabled=true;this.form.submit()">
+  </form>
+</div>
+
+<div class="agent-strip">
+  <span class="dot {{ 'warn' if agent.problem or not agent.can_book or not sip_ready or not booking_on }}"></span>
+  <div>
+    <div class="who">AI receptionist · {{ agent.label }}</div>
+    {% if not sip_ready %}<div class="warn-line"><i class="ti ti-alert-triangle"></i> Phone line not set up. <a href="{{ url_for('settings') }}">Open Settings</a></div>
+    {% elif agent.problem %}<div class="warn-line"><i class="ti ti-alert-triangle"></i> {{ agent.problem }}</div>
+    {% elif not agent.can_book %}<div class="warn-line"><i class="ti ti-alert-triangle"></i> This mode answers calls but can't book. Choose Gemini Live audio in <a href="{{ url_for('settings') }}#ai-settings">Settings</a>.</div>
+    {% elif business != active_business %}<div class="meta">Calls started here book into “{{ business }}”. Other AI calls use “{{ active_business }}”.</div>
+    {% else %}<div class="meta">Checks free slots, holds one while it confirms with the caller, then books it here.</div>{% endif %}
+  </div>
+  <form method="post" action="{{ url_for('appointments_settings') }}">
+    <input type="hidden" name="kb" value="{{ business }}">
+    <label><input type="checkbox" name="AI_BOOKING" value="1" {{ 'checked' if booking_on }} onchange="this.form.submit()"> Book on calls</label>
+    {% if business != active_business %}<button class="btn-secondary" type="submit">Use “{{ business }}” for all AI calls</button>{% endif %}
+  </form>
+</div>
+
+<div class="ap-layout">
+  <section>
+    <div class="ap-tabs" role="tablist">
+      <button class="ap-tab" role="tab" data-tab="bookings"><i class="ti ti-calendar-event"></i> Bookings <span class="n">{{ counts.booked }}</span></button>
+      <button class="ap-tab" role="tab" data-tab="doctors"><i class="ti ti-stethoscope"></i> Doctors <span class="n">{{ doctors|length }}</span></button>
+      <button class="ap-tab" role="tab" data-tab="new"><i class="ti ti-calendar-plus"></i> New booking</button>
+    </div>
+
+    <!-- Bookings -->
+    <div class="panel" data-panel="bookings">
+      <form method="get" action="{{ url_for('appointments_page') }}" class="toolbar">
+        <input type="hidden" name="kb" value="{{ business }}">
+        <input type="hidden" name="tab" value="bookings">
+        <input class="form-input" type="date" name="from" value="{{ date_from }}" aria-label="From date">
+        <input class="form-input" type="date" name="to" value="{{ date_to }}" aria-label="To date">
+        <select class="form-select" name="doctor_id" aria-label="Doctor" onchange="this.form.submit()">
+          <option value="">All doctors</option>
+          {% for d in doctors %}<option value="{{ d.id }}" {{ 'selected' if d.id == doctor_filter }}>{{ d.name }}</option>{% endfor %}
+        </select>
+        <button class="btn-secondary" type="submit">Show</button>
+      </form>
+      <div class="counts">
+        <span><b>{{ counts.booked }}</b> booked</span><span><b>{{ counts.completed }}</b> completed</span>
+        <span><b>{{ counts.no_show }}</b> no-show</span><span><b>{{ counts.cancelled }}</b> cancelled</span>
+      </div>
+      {% if appts %}
+        {% for day, rows in appts|groupby('appt_date') %}
+        <div class="day-group">
+          <h3 class="day-title">{{ rows[0].when.rsplit(', ', 1)[0] }} <span>{{ rows|selectattr('status', 'equalto', 'booked')|list|length }} booked</span></h3>
+          {% for a in rows|sort(attribute='start_time') %}
+          <div class="bk {{ a.status }}">
+            <div class="bk-time">{{ a.when.rsplit(', ', 1)[1] }}</div>
+            <div><div class="bk-who">{{ a.patient_name }}</div>
+              <div class="bk-sub">{{ a.patient_phone }}{% if a.notes %} · {{ a.notes }}{% endif %}</div></div>
+            <div><div>{{ a.doctor }}</div>
+              <div class="bk-sub">{% if a.source == 'call' %}<i class="ti ti-phone"></i> Booked by AI call{% else %}<i class="ti ti-building-hospital"></i> Front desk{% endif %} · #{{ a.id }}</div></div>
+            <form method="post" action="{{ url_for('appointments_status', appt_id=a.id) }}" style="margin:0;">
+              <select class="st {{ a.status }}" name="status" aria-label="Status for {{ a.patient_name }}" data-was="{{ a.status }}">
+                {% for s, l in [('booked','Booked'),('completed','Completed'),('no_show','No-show'),('cancelled','Cancelled')] %}
+                <option value="{{ s }}" {{ 'selected' if s == a.status }}>{{ l }}</option>{% endfor %}
+              </select>
+            </form>
+            <form method="post" action="{{ url_for('appointments_call') }}" style="margin:0;"
+                  onsubmit="return confirm('Call {{ a.patient_name }} now with the AI receptionist?');">
+              <input type="hidden" name="kb" value="{{ business }}"><input type="hidden" name="tab" value="bookings">
+              <input type="hidden" name="number" value="{{ a.patient_phone }}"><input type="hidden" name="name" value="{{ a.patient_name }}">
+              <button class="icon-btn call" type="submit" title="Call {{ a.patient_name }}" aria-label="Call {{ a.patient_name }}"><i class="ti ti-phone-outgoing"></i></button>
+            </form>
+          </div>
+          {% endfor %}
+        </div>
+        {% endfor %}
+      {% else %}
+        <div class="empty">No bookings between these dates.<br>
+          <button class="btn-primary" type="button" data-goto="new"><i class="ti ti-calendar-plus"></i> Book an appointment</button></div>
+      {% endif %}
+    </div>
+
+    <!-- Doctors -->
+    <div class="panel" data-panel="doctors" hidden>
+      {% if doctors %}
+      <div class="toolbar">
+        <input class="form-input" id="doc-q" type="search" placeholder="Search name, department or problem…" aria-label="Search doctors">
+        <select class="form-select" id="doc-dept" aria-label="Department">
+          <option value="">All departments ({{ departments|length }})</option>
+          {% for dep in departments %}<option>{{ dep }}</option>{% endfor %}
+        </select>
+        <button class="btn-primary" type="button" onclick="openDoctor()"><i class="ti ti-plus"></i> Add doctor</button>
+      </div>
+      <div class="chips" role="group" aria-label="Sits on">
+        <button class="chip" type="button" data-day="" aria-pressed="true">Any day</button>
+        {% for wd in week_days %}<button class="chip" type="button" data-day="{{ loop.index0 }}" aria-pressed="false">{{ wd }}{{ ' (today)' if loop.index0 == today_col }}</button>{% endfor %}
+      </div>
+      <div class="doc-list" id="doc-list">
+        {% for d in doctors %}
+        <div class="doc {{ '' if d.active else 'off' }}" data-text="{{ (d.name ~ ' ' ~ d.department ~ ' ' ~ d.expertise ~ ' ' ~ d.qualification)|lower }}"
+             data-dept="{{ d.department }}" data-days="{% for w in d.week %}{{ '1' if w else '0' }}{% endfor %}">
+          <div>
+            <div class="doc-name">{{ d.name }}{% if not d.active %} <span class="pill">Off</span>{% endif %}</div>
+            <div class="doc-sub">{{ d.qualification }}</div>
+            <div class="dept" style="--dc:hsl({{ dept_hue[d.department] }} 65% 58%)">{{ d.department or 'No department' }}</div>
+          </div>
+          <div>
+            <div class="exp">{{ d.expertise or '—' }}</div>
+            <div class="fee">{{ d.slot_minutes }} min slots{% if d.fee %} · {{ d.fee }} Tk{% endif %}{% if d.leave_dates %} · on leave {{ d.leave_dates }}{% endif %}</div>
+          </div>
+          <div class="week" aria-label="Weekly hours: {{ d.schedule_summary }}">
+            {% for w in d.week %}<div class="wk {{ 'on' if w }} {{ 'today' if loop.index0 == today_col }}" title="{{ week_days[loop.index0] }}: {{ w or 'off' }}"><b>{{ week_days[loop.index0] }}</b>{{ w.split('–')[0] if w else '' }}</div>{% endfor %}
+          </div>
+          <div class="row-actions">
+            <button class="icon-btn" type="button" onclick="openDoctor({{ d.id }})" title="Edit {{ d.name }}" aria-label="Edit {{ d.name }}"><i class="ti ti-pencil"></i></button>
+            <button class="icon-btn" type="button" onclick="bookWith({{ d.id }})" title="Book with {{ d.name }}" aria-label="Book with {{ d.name }}"><i class="ti ti-calendar-plus"></i></button>
+            <form method="post" action="{{ url_for('appointments_doctor_delete', doctor_id=d.id) }}" style="margin:0;"
+                  onsubmit="return confirm('Delete {{ d.name }} and all of their bookings? To keep the history, switch the doctor off instead.');">
+              <input type="hidden" name="kb" value="{{ business }}">
+              <button class="icon-btn danger" type="submit" title="Delete {{ d.name }}" aria-label="Delete {{ d.name }}"><i class="ti ti-trash"></i></button>
+            </form>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+      <p class="empty" id="doc-none" hidden>No doctor matches. Clear the search or pick another day.</p>
+      <form method="post" action="{{ url_for('appointments_sample_doctors') }}" style="margin-top:12px;">
+        <input type="hidden" name="kb" value="{{ business }}">
+        <button class="btn-link" type="submit"><i class="ti ti-users-plus"></i> Add missing sample doctors</button>
+      </form>
+      {% else %}
+      <div class="empty">“{{ business }}” has no doctors yet.<br>
+        <button class="btn-primary" type="button" onclick="openDoctor()"><i class="ti ti-plus"></i> Add doctor</button>
+        <form method="post" action="{{ url_for('appointments_sample_doctors') }}" style="display:inline;">
+          <input type="hidden" name="kb" value="{{ business }}">
+          <button class="btn-secondary" type="submit"><i class="ti ti-users-plus"></i> Load {{ sample_count }} sample doctors</button>
+        </form>
+      </div>
+      {% endif %}
+    </div>
+
+    <!-- New booking -->
+    <div class="panel" data-panel="new" hidden>
+      {% if doctors %}
+      <form method="post" action="{{ url_for('appointments_book') }}" id="book-form">
+        <input type="hidden" name="kb" value="{{ business }}">
+        <input type="hidden" name="date" id="b-date"><input type="hidden" name="time" id="b-time">
+        <div class="form-row">
+          <div class="form-group">
+            <label class="form-label" for="b-doc">Doctor</label>
+            <select class="form-select" name="doctor_id" id="b-doc">
+              {% for dep, ds in doctors|selectattr('active')|groupby('department') %}
+              <optgroup label="{{ dep or 'Other' }}">{% for d in ds %}<option value="{{ d.id }}">{{ d.name }}</option>{% endfor %}</optgroup>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="b-from">From date</label>
+            <input class="form-input" type="date" id="b-from" value="{{ today }}" min="{{ today }}">
+          </div>
+        </div>
+        <div class="field-note" id="slot-meta"></div>
+        <div id="slots"></div>
+        <div class="picked" id="picked" hidden></div>
+        <div class="form-row" style="margin-top:14px;">
+          <div class="form-group">
+            <label class="form-label" for="b-name">Patient name</label>
+            <input class="form-input" name="patient_name" id="b-name" required>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="b-phone">Phone</label>
+            <input class="form-input" name="patient_phone" id="b-phone" required placeholder="01XXXXXXXXX" inputmode="tel">
+          </div>
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="b-notes">Note (optional)</label>
+          <input class="form-input" name="notes" id="b-notes" placeholder="e.g. follow-up visit">
+        </div>
+        <button class="btn-primary" type="submit" id="b-submit" disabled><i class="ti ti-calendar-check"></i> <span id="b-label">Pick a time first</span></button>
+      </form>
+      {% else %}
+      <div class="empty">Add a doctor before booking.<br><button class="btn-primary" type="button" data-goto="doctors">Go to doctors</button></div>
+      {% endif %}
+    </div>
+  </section>
+
+  <!-- Call console -->
+  <aside class="console">
+    <div class="card">
+      <h2><i class="ti ti-phone-call"></i> Call with the AI receptionist</h2>
+      <p class="lead">The AI calls this number, talks in Bangla or English, and books into “{{ business }}”.</p>
+      <form method="post" action="{{ url_for('appointments_call') }}" id="call-form">
+        <input type="hidden" name="kb" value="{{ business }}">
+        <input type="hidden" name="tab" id="call-tab" value="bookings">
+        <div class="form-group">
+          <label class="form-label" for="c-num">Phone number</label>
+          <input class="form-input dial" id="c-num" name="number" required placeholder="01XXXXXXXXX" inputmode="tel" autocomplete="off">
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="c-name">Name (optional)</label>
+          <input class="form-input" id="c-name" name="name" placeholder="Who you are calling">
+        </div>
+        <button class="btn-primary call-btn" type="submit" {{ 'disabled' if not sip_ready or agent.problem }}><i class="ti ti-phone-outgoing"></i> Start AI call</button>
+      </form>
+      <div class="recent">
+        <h3>Recent AI calls</h3>
+        {% if recent_calls %}
+          {% for c in recent_calls %}
+          <div class="rc" data-call="{{ c.id }}">
+            <div>
+              <a href="{{ url_for('call_detail', call_id=c.id) }}">{{ c.contact_name or c.number }}</a>
+              <div class="sub">{{ (c.started_at or '')[5:16] }}{% if c.talk_seconds %} · {{ c.talk_seconds }} s{% endif %}{% if c.booked %} · {{ c.booked }} booked{% endif %}</div>
+            </div>
+            <span class="pill {{ c.status }}" data-status>{{ c.status.replace('_', ' ') }}</span>
+          </div>
+          {% endfor %}
+        {% else %}
+          <p class="field-note">No AI calls yet.</p>
+        {% endif %}
+      </div>
+    </div>
+  </aside>
+</div>
+
+<!-- Add / edit doctor -->
+<dialog class="doc-dlg" id="doc-dlg" aria-labelledby="dlg-title">
+  <form method="post" action="{{ url_for('appointments_doctor_save') }}" id="doc-form">
+    <input type="hidden" name="kb" value="{{ business }}">
+    <input type="hidden" name="doctor_id" id="f-id">
+    <div class="dlg-head">
+      <h2 id="dlg-title">Add doctor</h2>
+      <button class="icon-btn" type="button" onclick="this.closest('dialog').close()" aria-label="Close"><i class="ti ti-x"></i></button>
+    </div>
+    <div class="dlg-body">
+      <div class="dlg-grid">
+        <div class="form-group"><label class="form-label" for="f-name">Name</label>
+          <input class="form-input" name="name" id="f-name" required placeholder="ডা. মাহমুদ রহমান"></div>
+        <div class="form-group"><label class="form-label" for="f-department">Department</label>
+          <input class="form-input" name="department" id="f-department" list="dept-list" placeholder="Neurology (নিউরোলজি)">
+          <datalist id="dept-list">{% for dep in departments %}<option value="{{ dep }}">{% endfor %}</datalist></div>
+        <div class="form-group"><label class="form-label" for="f-qualification">Qualification</label>
+          <input class="form-input" name="qualification" id="f-qualification" placeholder="MBBS, FCPS"></div>
+        <div class="form-group"><label class="form-label" for="f-fee">Visit fee (Tk)</label>
+          <input class="form-input" type="number" min="0" name="fee" id="f-fee" placeholder="800"></div>
+        <div class="form-group span2"><label class="form-label" for="f-expertise">Problems they treat</label>
+          <input class="form-input" name="expertise" id="f-expertise" placeholder="মাথাব্যথা, মাইগ্রেন, স্ট্রোক">
+          <div class="field-note">The AI matches what the caller says to this, so use the caller's own words.</div></div>
+        <div class="form-group span2"><label class="form-label" for="f-schedule">Weekly hours</label>
+          <textarea class="form-textarea" name="schedule" id="f-schedule" rows="3" required placeholder="sun-thu 10:00-14:00&#10;sat 4pm-8pm" style="min-height:80px;"></textarea>
+          <div class="field-note">One line per set of days, e.g. <code>sun-thu 10:00-14:00</code>, <code>sat, mon 4pm-8pm</code> or <code>daily 9-13, 17-20</code>. Bangla day names work too.</div>
+          <div class="week preview-week" id="f-week" aria-hidden="true"></div></div>
+        <div class="form-group"><label class="form-label" for="f-slot">Slot length</label>
+          <select class="form-select" name="slot_minutes" id="f-slot">
+            {% for m in [5,10,15,20,30,45,60] %}<option value="{{ m }}">{{ m }} minutes</option>{% endfor %}
+          </select></div>
+        <div class="form-group"><label class="form-label" for="f-leave">Leave dates</label>
+          <input class="form-input" name="leave_dates" id="f-leave" placeholder="2026-12-16, 2026-12-25">
+          <div class="field-note">No slots are offered on these days.</div></div>
+      </div>
+    </div>
+    <div class="dlg-foot">
+      <label style="display:flex;gap:8px;align-items:center;cursor:pointer;">
+        <input type="hidden" name="active" value="0"><input type="checkbox" name="active" value="1" id="f-active" checked> Offer to callers
+      </label>
+      <div style="display:flex;gap:8px;">
+        <button class="btn-secondary" type="button" onclick="this.closest('dialog').close()">Cancel</button>
+        <button class="btn-primary" type="submit" id="f-submit"><i class="ti ti-device-floppy"></i> <span>Add doctor</span></button>
+      </div>
+    </div>
+  </form>
+</dialog>
+
+<script>
+const DOCTORS = {{ doctors_json|tojson }};
+const WEEK_DAYS = {{ week_days|list|tojson }};
+
+/* Tabs */
+const tabs = document.querySelectorAll('.ap-tab');
+function showTab(name) {
+  tabs.forEach(t => t.setAttribute('aria-selected', t.dataset.tab === name));
+  document.querySelectorAll('.panel').forEach(p => p.hidden = p.dataset.panel !== name);
+  document.getElementById('call-tab').value = name;
+  const u = new URL(location); u.searchParams.set('tab', name); history.replaceState(null, '', u);
+}
+tabs.forEach(t => t.addEventListener('click', () => showTab(t.dataset.tab)));
+document.querySelectorAll('[data-goto]').forEach(b => b.addEventListener('click', () => showTab(b.dataset.goto)));
+showTab(new URLSearchParams(location.search).get('tab') || ({{ 'true' if edit else 'false' }} ? 'doctors' : 'bookings'));
+
+/* Status change */
+document.querySelectorAll('select.st').forEach(sel => sel.addEventListener('change', () => {
+  if (sel.value === 'cancelled' && !confirm('Cancel this booking? The time becomes free again.')) { sel.value = sel.dataset.was; return; }
+  sel.form.submit();
+}));
+
+/* Doctor filters */
+const q = document.getElementById('doc-q'), dept = document.getElementById('doc-dept');
+let day = '';
+function filterDoctors() {
+  if (!q) return;
+  const text = q.value.trim().toLowerCase();
+  let shown = 0;
+  document.querySelectorAll('#doc-list .doc').forEach(el => {
+    const ok = (!text || el.dataset.text.includes(text)) && (!dept.value || el.dataset.dept === dept.value)
+             && (day === '' || el.dataset.days[+day] === '1');
+    el.hidden = !ok; if (ok) shown++;
+  });
+  document.getElementById('doc-none').hidden = shown > 0;
+}
+q?.addEventListener('input', filterDoctors); dept?.addEventListener('change', filterDoctors);
+document.querySelectorAll('.chip').forEach(c => c.addEventListener('click', () => {
+  day = c.dataset.day;
+  document.querySelectorAll('.chip').forEach(x => x.setAttribute('aria-pressed', x === c));
+  filterDoctors();
+}));
+
+/* Doctor dialog */
+const dlg = document.getElementById('doc-dlg');
+function openDoctor(id) {
+  const d = DOCTORS.find(x => x.id === id) || {active: 1, slot_minutes: 15};
+  document.getElementById('dlg-title').textContent = id ? 'Edit ' + d.name : 'Add doctor';
+  document.querySelector('#f-submit span').textContent = id ? 'Save changes' : 'Add doctor';
+  document.getElementById('f-id').value = id || '';
+  for (const k of ['name', 'department', 'qualification', 'expertise', 'schedule']) document.getElementById('f-' + k).value = d[k] || '';
+  document.getElementById('f-fee').value = d.fee || '';
+  document.getElementById('f-leave').value = d.leave_dates || '';
+  document.getElementById('f-slot').value = String(d.slot_minutes || 15);
+  document.getElementById('f-active').checked = !!d.active;
+  previewWeek(); dlg.showModal(); document.getElementById('f-name').focus();
+}
+/* Live preview of the weekly hours while typing (simplified version of the server's parser) */
+const DAY_IDX = {sat:0, sun:1, mon:2, tue:3, wed:4, thu:5, fri:6, 'শনি':0, 'রবি':1, 'সোম':2, 'মঙ্গল':3, 'বুধ':4, 'বৃহস্পতি':5, 'শুক্র':6};
+function dayOf(tok) { tok = (tok || '').trim().toLowerCase().replace('বার', ''); for (const k in DAY_IDX) if (tok && tok.startsWith(k)) return DAY_IDX[k]; return -1; }
+function previewWeek() {
+  const on = Array(7).fill(false);
+  for (const line of document.getElementById('f-schedule').value.split('\n')) {
+    const m = line.match(/^\s*(.+?)\s+[\d০-৯]/); if (!m) continue;
+    const spec = m[1].trim().toLowerCase();
+    if (/^(daily|every ?day|all|প্রতিদিন)/.test(spec)) { on.fill(true); continue; }
+    for (const part of spec.split(/\s*,\s*|\s+(?=[^-–\s]+$)/)) {
+      const [a, b] = part.split(/\s*[-–]\s*/).map(dayOf);
+      if (a < 0) continue;
+      if (b === undefined || b < 0) { on[a] = true; continue; }
+      for (let i = a; ; i = (i + 1) % 7) { on[i] = true; if (i === b) break; }
+    }
+  }
+  document.getElementById('f-week').innerHTML = WEEK_DAYS.map((w, i) => `<div class="wk ${on[i] ? 'on' : ''}"><b>${w}</b></div>`).join('');
+}
+document.getElementById('f-schedule').addEventListener('input', previewWeek);
+{% if edit %}openDoctor({{ edit.id }});{% endif %}
+
+/* New booking: slot picker */
+const bDoc = document.getElementById('b-doc');
+function bookWith(id) { showTab('new'); if (bDoc) { bDoc.value = id; loadSlots(); } }
+async function loadSlots() {
+  if (!bDoc) return;
+  const from = document.getElementById('b-from'), box = document.getElementById('slots'), meta = document.getElementById('slot-meta');
+  const picked = document.getElementById('picked'), submit = document.getElementById('b-submit'), label = document.getElementById('b-label');
+  document.getElementById('b-date').value = document.getElementById('b-time').value = '';
+  picked.hidden = true; submit.disabled = true; label.textContent = 'Pick a time first';
+  meta.textContent = 'Finding free times…'; box.innerHTML = '';
+  const r = await fetch(`{{ url_for('api_appointment_slots') }}?doctor_id=${bDoc.value}&date=${from.value}`);
+  const data = await r.json();
+  if (data.error) { meta.textContent = data.error; return; }
+  meta.textContent = `${data.department || ''} · ${data.slot_minutes} min${data.fee ? ' · ' + data.fee + ' Tk' : ''}${data.note ? ' — ' + data.note : ''}`;
+  if (!data.slots.length) { box.innerHTML = '<p class="field-note">No free time in the next 3 weeks.</p>'; return; }
+  const byDate = {};
+  for (const s of data.slots) (byDate[s.date] ||= []).push(s);
+  for (const slots of Object.values(byDate)) {
+    const h = document.createElement('div'); h.className = 'slot-day'; h.textContent = slots[0].label.split(', ')[0];
+    const g = document.createElement('div'); g.className = 'slot-grid';
+    for (const s of slots) {
+      const b = document.createElement('button'); b.type = 'button'; b.className = 'slot-btn'; b.setAttribute('aria-pressed', 'false');
+      b.textContent = s.label.split(', ').pop();
+      b.onclick = () => {
+        box.querySelectorAll('.slot-btn').forEach(x => x.setAttribute('aria-pressed', 'false'));
+        b.setAttribute('aria-pressed', 'true');
+        document.getElementById('b-date').value = s.date; document.getElementById('b-time').value = s.time;
+        picked.hidden = false; picked.textContent = `${data.doctor} — ${s.label}`;
+        submit.disabled = false; label.textContent = 'Book ' + b.textContent;
+      };
+      g.append(b);
+    }
+    box.append(h, g);
+  }
+}
+bDoc?.addEventListener('change', loadSlots);
+document.getElementById('b-from')?.addEventListener('change', loadSlots);
+loadSlots();
+
+/* Live status of recent AI calls */
+const LIVE = new Set(['initiated', 'ringing', 'answered']);
+async function refreshCalls() {
+  const rows = document.querySelectorAll('.rc[data-call]');
+  if (![...rows].some(r => LIVE.has(r.querySelector('[data-status]').textContent.trim()))) return;
+  const data = await (await fetch('{{ url_for("api_active") }}')).json();
+  const byId = Object.fromEntries(data.calls.map(c => [String(c.id), c]));
+  rows.forEach(r => {
+    const c = byId[r.dataset.call]; if (!c) return;
+    const pill = r.querySelector('[data-status]');
+    pill.className = 'pill ' + c.status;
+    pill.innerHTML = (c.live ? '<span class="live-dot"></span>' : '') + c.status.replace('_', ' ');
+  });
+}
+setInterval(refreshCalls, 3000); refreshCalls();
+</script>
+{% endblock %}

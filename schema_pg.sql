@@ -133,3 +133,40 @@ CREATE TABLE IF NOT EXISTS kb_chunks (
 );
 
 CREATE INDEX IF NOT EXISTS kb_chunks_kb_idx ON kb_chunks (kb);
+
+CREATE TABLE IF NOT EXISTS doctors (
+    id             SERIAL PRIMARY KEY,
+    business       TEXT NOT NULL DEFAULT 'default',
+    name           TEXT NOT NULL,
+    department     TEXT NOT NULL DEFAULT '',
+    expertise      TEXT NOT NULL DEFAULT '',
+    qualification  TEXT NOT NULL DEFAULT '',
+    fee            INTEGER NOT NULL DEFAULT 0,
+    slot_minutes   INTEGER NOT NULL DEFAULT 15,
+    schedule       TEXT NOT NULL DEFAULT '',
+    leave_dates    TEXT NOT NULL DEFAULT '',
+    active         INTEGER NOT NULL DEFAULT 1,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS appointments (
+    id             SERIAL PRIMARY KEY,
+    business       TEXT NOT NULL DEFAULT 'default',
+    doctor_id      INTEGER NOT NULL REFERENCES doctors(id) ON DELETE CASCADE,
+    appt_date      TEXT NOT NULL,
+    start_time     TEXT NOT NULL,
+    patient_name   TEXT NOT NULL DEFAULT '',
+    patient_phone  TEXT NOT NULL DEFAULT '',
+    status         TEXT NOT NULL DEFAULT 'booked',
+    hold_expires   TEXT,
+    hold_ref       TEXT NOT NULL DEFAULT '',
+    source         TEXT NOT NULL DEFAULT 'call',
+    call_id        INTEGER,
+    notes          TEXT NOT NULL DEFAULT '',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_appointments_slot ON appointments (doctor_id, appt_date, start_time)
+    WHERE status IN ('held', 'booked');
+CREATE INDEX IF NOT EXISTS appointments_date_idx ON appointments (business, appt_date);
+CREATE INDEX IF NOT EXISTS appointments_phone_idx ON appointments (patient_phone);

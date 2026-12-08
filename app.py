@@ -1081,8 +1081,9 @@ def settings():
             db.set_setting("AI_BARGE_IN", "1" if request.form.get("AI_BARGE_IN") else "0")
             db.set_setting("AI_FILLERS", "1" if request.form.get("AI_FILLERS") else "0")
             db.set_setting("AI_GREETING_ON", "1" if request.form.get("AI_GREETING_ON") else "0")
-            if request.form.get("AI_OPENAI_API_KEY"):
-                db.set_setting("OPENAI_API_KEY", request.form.get("AI_OPENAI_API_KEY").strip())
+            openai_key = next((v.strip() for v in request.form.getlist("AI_OPENAI_API_KEY") if v.strip()), "")
+            if openai_key:
+                db.set_setting("OPENAI_API_KEY", openai_key)
             gemini_key = next((v.strip() for v in request.form.getlist("AI_GEMINI_API_KEY") if v.strip()), "")
             if gemini_key:
                 db.set_setting("GEMINI_API_KEY", gemini_key)
@@ -1126,6 +1127,7 @@ def settings():
         ai=_ai_form_values(),
         realtime_voices=__import__("realtime_agent").REALTIME_VOICES,
         live_voices=__import__("gemini_live_agent").LIVE_VOICES,
+        live_models=__import__("gemini_live_agent").LIVE_MODELS,
         sip_ready=call_runner.sip_ready(),
     )
 
@@ -1343,6 +1345,178 @@ def api_knowledge_search():
                                   use_reranker=data.get("rerank", True) is not False))
     except Exception as exc:
         return jsonify({"error": str(exc)}), 500
+
+
+# ---------------------------------------------------------------------------
+# Appointments: doctors, schedules, bookings
+# ---------------------------------------------------------------------------
+
+def _business_names() -> list[str]:
+    import rag
+    names = set(rag.knowledge_bases())
+    names |= {r["business"] for r in db.query("SELECT DISTINCT business FROM doctors")}
+    return sorted(names)
+
+
+@app.route("/appointments")
+def appointments_page():
+    import datetime as dt
+    import booking
+    business = _kb_name()
+    today = booking.now_local().date()
+    date_from = request.args.get("from") or today.isoformat()
+    date_to = request.args.get("to") or (today + dt.timedelta(days=13)).isoformat()
+    doctor_filter = request.args.get("doctor_id", type=int)
+    docs = booking.doctors(business)
+    for d in docs:
+        d["schedule_summary"] = booking.schedule_summary(d["schedule"])
+    order = (5, 6, 0, 1, 2, 3, 4)                       # Bangladesh week: Sat … Fri
+    for d in docs:
+        try:
+            rows = booking.parse_schedule(d["schedule"])
+        except booking.BookingError:
+            rows = []
+        d["week"] = [", ".join(f"{_short_time(a)}–{_short_time(b)}" for w, a, b in rows if w == day) for day in order]
+    edit = booking.doctor(request.args.get("edit", type=int)) if request.args.get("edit") else None
+    appts = booking.appointments(business, date_from, date_to, doctor_filter)
+    depts = sorted({d["department"] for d in docs})
+    cfg = call_runner.ai_agent_config()
+    agent = {
+        "mode": cfg.brain_provider,
+        "label": call_runner._brain_label(cfg),
+        "problem": cfg.missing_key(),
+        "can_book": cfg.brain_provider == "gemini_live",
+    }
+    recent_calls = db.query(
+        "SELECT c.id, c.number, c.status, c.talk_seconds, c.started_at, ct.name AS contact_name "
+        "FROM calls c LEFT JOIN contacts ct ON ct.id = c.contact_id WHERE c.call_type = 'ai' "
+        "ORDER BY c.id DESC LIMIT 8")
+    booked_by_call = {r["call_id"]: r["n"] for r in db.query(
+        "SELECT call_id, COUNT(*) AS n FROM appointments WHERE call_id IS NOT NULL AND status <> 'held' GROUP BY call_id")}
+    for c in recent_calls:
+        c["booked"] = booked_by_call.get(c["id"], 0)
+    return render_template(
+        "appointments.html",
+        week_days=("Sat", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri"),
+        dept_hue={dep: round(i * 360 / max(1, len(depts))) for i, dep in enumerate(depts)},
+        sample_count=len(__import__("demo_doctors").SAMPLE_DOCTORS),
+        today_col=order.index(booking.now_local().weekday()),
+        agent=agent,
+        recent_calls=recent_calls,
+        doctors_json=[{k: d[k] for k in ("id", "name", "department", "expertise", "qualification", "fee",
+                                          "slot_minutes", "schedule", "leave_dates", "active")} for d in docs],
+        business=business,
+        businesses=sorted(set(_business_names()) | {business}),
+        active_business=db.get_setting("AI_KB", "") or "default",
+        booking_on=db.get_setting("AI_BOOKING", "1") != "0",
+        doctors=docs,
+        departments=booking.departments(business),
+        edit=edit,
+        appts=appts,
+        counts={s: sum(1 for a in appts if a["status"] == s) for s in ("booked", "completed", "cancelled", "no_show")},
+        date_from=date_from,
+        date_to=date_to,
+        doctor_filter=doctor_filter,
+        today=today.isoformat(),
+        sip_ready=call_runner.sip_ready(),
+    )
+
+
+@app.route("/appointments/doctors/save", methods=["POST"])
+def appointments_doctor_save():
+    import booking
+    business = _kb_name()
+    doctor_id = request.form.get("doctor_id", type=int)
+    try:
+        data = request.form.to_dict()
+        data["active"] = 1 if "1" in request.form.getlist("active") else 0
+        booking.save_doctor(data, business, doctor_id)
+        flash(f"Doctor {'updated' if doctor_id else 'added'}.", "success")
+    except booking.BookingError as exc:
+        flash(str(exc), "error")
+        return redirect(url_for("appointments_page", kb=business, tab="doctors", edit=doctor_id or None))
+    return redirect(url_for("appointments_page", kb=business, tab="doctors"))
+
+
+@app.route("/appointments/doctors/<int:doctor_id>/delete", methods=["POST"])
+def appointments_doctor_delete(doctor_id: int):
+    import booking
+    booking.delete_doctor(doctor_id)
+    flash("Doctor and their bookings deleted.", "success")
+    return redirect(url_for("appointments_page", kb=_kb_name(), tab="doctors"))
+
+
+@app.route("/appointments/book", methods=["POST"])
+def appointments_book():
+    import booking
+    business = _kb_name()
+    f = request.form
+    try:
+        res = booking.book(f.get("doctor_id", type=int), f.get("date"), f.get("time"), f.get("patient_name"),
+                           f.get("patient_phone"), business=business, source="web", notes=f.get("notes", ""))
+        flash(f"Booked {res['patient_name']} with {res['doctor']} — {res['when']} (serial {res['serial']}).", "success")
+    except booking.BookingError as exc:
+        flash(f"Not booked: {exc}", "error")
+    return redirect(url_for("appointments_page", kb=business, tab="bookings"))
+
+
+@app.route("/appointments/<int:appt_id>/status", methods=["POST"])
+def appointments_status(appt_id: int):
+    import booking
+    try:
+        booking.set_status(appt_id, request.form.get("status", ""))
+        flash("Appointment updated.", "success")
+    except booking.BookingError as exc:
+        flash(str(exc), "error")
+    return redirect(request.referrer or url_for("appointments_page"))
+
+
+def _short_time(hhmm: str) -> str:
+    """'16:00' -> '4p', '10:30' -> '10:30a' (compact, for the week strip)."""
+    h, m = (int(x) for x in hhmm.split(":"))
+    return f"{(h % 12) or 12}{'' if m == 0 else f':{m:02d}'}{'a' if h < 12 else 'p'}"
+
+
+@app.route("/appointments/call", methods=["POST"])
+def appointments_call():
+    business = _kb_name()
+    import booking
+    number = request.form.get("number", "").strip()
+    try:
+        number = booking.clean_phone(number)               # strict Bangladesh mobile check before dialling
+        call_runner.start_ai_call(number, name=request.form.get("name", "").strip(), kb=business)
+        flash(f"Calling {mask_number(number)}. The AI receptionist will talk and book for “{business}”.", "success")
+    except Exception as exc:
+        flash(f"Call not started: {exc}", "error")
+    return redirect(url_for("appointments_page", kb=business, tab=request.form.get("tab") or None))
+
+
+@app.route("/appointments/doctors/sample", methods=["POST"])
+def appointments_sample_doctors():
+    import demo_doctors
+    business = _kb_name()
+    added = demo_doctors.load_sample_doctors(business)
+    flash(f"Added {added} sample doctors." if added else "All sample doctors are already in the list.", "success")
+    return redirect(url_for("appointments_page", kb=business, tab="doctors"))
+
+
+@app.route("/appointments/settings", methods=["POST"])
+def appointments_settings():
+    business = _kb_name()
+    db.set_setting("AI_KB", business)
+    db.set_setting("AI_BOOKING", "1" if request.form.get("AI_BOOKING") else "0")
+    flash(f"The AI agent now books for “{business}”.", "success")
+    return redirect(url_for("appointments_page", kb=business))
+
+
+@app.route("/api/appointments/slots")
+def api_appointment_slots():
+    import booking
+    try:
+        return jsonify(booking.availability(request.args.get("doctor_id", type=int), request.args.get("date"),
+                                            request.args.get("part"), limit=60))
+    except booking.BookingError as exc:
+        return jsonify({"error": str(exc)}), 400
 
 
 @app.route("/bangla-guide")

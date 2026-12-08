@@ -44,6 +44,17 @@ def active_call_ids() -> list[int]:
     return list(_active_ivr_calls.keys())
 
 
+def _hang_up_all_on_exit() -> None:
+    """When the app stops (Ctrl+C, code reload, crash), hang up every live call. A call left open at the SIP
+    provider keeps the line busy and new calls are silently ignored until the provider times it out."""
+    for call in list(_active_ivr_calls.values()):
+        call.abort()
+
+
+import atexit  # noqa: E402
+atexit.register(_hang_up_all_on_exit)
+
+
 # --- Settings & SIP helpers ---
 
 def sip_config() -> dict[str, str]:
@@ -372,6 +383,7 @@ def ai_agent_config():
         fillers=db.get_setting("AI_FILLERS", "1") != "0",
         rag=db.get_setting("AI_RAG", "1") != "0",
         kb=db.get_setting("AI_KB", "") or "default",
+        booking=db.get_setting("AI_BOOKING", "1") != "0",
         live_model=db.get_setting("AI_LIVE_MODEL", "") or DEFAULT_LIVE_MODEL,
         live_voice=db.get_setting("AI_LIVE_VOICE", "") or "Kore",
         live_language=db.get_setting("AI_LIVE_LANGUAGE", ""),
@@ -384,13 +396,16 @@ def _brain_label(cfg) -> str:
             "local": f"GPU {cfg.local_model} + {cfg.local_voice} voice"}.get(cfg.brain_provider, cfg.llm_model)
 
 
-def start_ai_call(number: str, *, name: str = "") -> int:
-    """Place an outbound call handled end-to-end by the AI voice agent."""
+def start_ai_call(number: str, *, name: str = "", kb: str = "") -> int:
+    """Place an outbound call handled end-to-end by the AI voice agent. `kb` picks the business (knowledge base
+    and doctor list) for this call only; by default the one chosen in Settings is used."""
     from ai_agent import AgentSession
 
     if not sip_ready():
         raise RuntimeError("SIP credentials not configured. Open Settings first.")
     cfg = ai_agent_config()
+    if kb:
+        cfg.kb = kb
     problem = cfg.missing_key()
     if problem:
         raise RuntimeError(problem)
@@ -415,6 +430,8 @@ def start_ai_call(number: str, *, name: str = "") -> int:
     elif cfg.brain_provider == "gemini_live":
         from gemini_live_agent import GeminiLiveSession
         session = GeminiLiveSession(cfg)
+        session.caller_phone = normalized              # the agent confirms this number instead of asking
+        session.db_call_id = call_id                    # bookings are linked to this call
     else:
         session = AgentSession(cfg)
     _executor.submit(_run_ivr_thread, call_id, dial_target, None, sip, session)
