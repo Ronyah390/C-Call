@@ -1379,6 +1379,11 @@ def appointments_page():
         d["week"] = [", ".join(f"{_short_time(a)}–{_short_time(b)}" for w, a, b in rows if w == day) for day in order]
     edit = booking.doctor(request.args.get("edit", type=int)) if request.args.get("edit") else None
     appts = booking.appointments(business, date_from, date_to, doctor_filter)
+    docs_by_id = {d["id"]: d for d in docs}
+    for a in appts:                                      # mark bookings a leave day / hours change broke
+        doc = docs_by_id.get(a["doctor_id"])
+        a["problem"] = booking.booking_problem(doc, a["appt_date"], a["start_time"]) \
+            if doc and a["status"] == "booked" else ""
     depts = sorted({d["department"] for d in docs})
     cfg = call_runner.ai_agent_config()
     agent = {
@@ -1430,8 +1435,14 @@ def appointments_doctor_save():
     try:
         data = request.form.to_dict()
         data["active"] = 1 if "1" in request.form.getlist("active") else 0
-        booking.save_doctor(data, business, doctor_id)
+        saved_id = booking.save_doctor(data, business, doctor_id)
         flash(f"Doctor {'updated' if doctor_id else 'added'}.", "success")
+        clashes = booking.schedule_conflicts(saved_id)
+        if clashes:
+            listed = "; ".join(f"{c['patient_name']} — {c['when']} ({c['problem'].lower()})" for c in clashes[:5])
+            more = f" and {len(clashes) - 5} more" if len(clashes) > 5 else ""
+            flash(f"{len(clashes)} upcoming booking(s) no longer fit this doctor's hours: {listed}{more}. "
+                  "They are marked in Bookings — call the patients to move or cancel them.", "error")
     except booking.BookingError as exc:
         flash(str(exc), "error")
         return redirect(url_for("appointments_page", kb=business, tab="doctors", edit=doctor_id or None))

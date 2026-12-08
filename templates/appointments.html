@@ -77,6 +77,10 @@
   .bk-time{font-family:var(--fh);font-weight:700;font-size:15px;font-variant-numeric:tabular-nums;}
   .bk-who{font-weight:600;}
   .bk-sub{font-size:12.5px;color:var(--text2);margin-top:2px;font-variant-numeric:tabular-nums;}
+  .bk.needs-fix{border-color:rgba(245,166,35,.45);background:linear-gradient(90deg,rgba(245,166,35,.07),var(--surface) 40%);}
+  .fix-tag{display:inline-flex;gap:5px;align-items:center;font-size:12px;font-weight:600;color:var(--amber);margin:3px 0 1px;}
+  .fix-count{color:var(--amber);}
+  .fix-count b{color:var(--amber) !important;}
   .bk.cancelled .bk-time,.bk.cancelled .bk-who{text-decoration:line-through;color:var(--text3);}
   .st{appearance:none;border-radius:999px;padding:5px 12px;font:600 12px var(--fb);border:1px solid var(--border2);
     background:var(--bg2);color:var(--text);cursor:pointer;width:100%;}
@@ -185,17 +189,20 @@
       <div class="counts">
         <span><b>{{ counts.booked }}</b> booked</span><span><b>{{ counts.completed }}</b> completed</span>
         <span><b>{{ counts.no_show }}</b> no-show</span><span><b>{{ counts.cancelled }}</b> cancelled</span>
+        {% set broken = appts|selectattr('problem')|list|length %}
+        {% if broken %}<span class="fix-count"><i class="ti ti-alert-triangle"></i> <b>{{ broken }}</b> need a new time</span>{% endif %}
       </div>
       {% if appts %}
         {% for day, rows in appts|groupby('appt_date') %}
         <div class="day-group">
           <h3 class="day-title">{{ rows[0].when.rsplit(', ', 1)[0] }} <span>{{ rows|selectattr('status', 'equalto', 'booked')|list|length }} booked</span></h3>
           {% for a in rows|sort(attribute='start_time') %}
-          <div class="bk {{ a.status }}">
+          <div class="bk {{ a.status }}{{ ' needs-fix' if a.problem }}">
             <div class="bk-time">{{ a.when.rsplit(', ', 1)[1] }}</div>
             <div><div class="bk-who">{{ a.patient_name }}</div>
               <div class="bk-sub">{{ a.patient_phone }}{% if a.notes %} · {{ a.notes }}{% endif %}</div></div>
             <div><div>{{ a.doctor }}</div>
+              {% if a.problem %}<div class="fix-tag"><i class="ti ti-alert-triangle"></i> {{ a.problem }} — call to move it</div>{% endif %}
               <div class="bk-sub">{% if a.source == 'call' %}<i class="ti ti-phone"></i> Booked by AI call{% else %}<i class="ti ti-building-hospital"></i> Front desk{% endif %} · #{{ a.id }}</div></div>
             <form method="post" action="{{ url_for('appointments_status', appt_id=a.id) }}" style="margin:0;">
               <select class="st {{ a.status }}" name="status" aria-label="Status for {{ a.patient_name }}" data-was="{{ a.status }}">

@@ -108,8 +108,26 @@ def date_label(d: dt.date) -> str:
 
 
 def part_of_day(hhmm: str) -> str:
+    """How a Bangladeshi caller names the time: সকাল < 12:00 ≤ দুপুর < 15:00 ≤ বিকেল < 18:00 ≤ সন্ধ্যা."""
     m = _minutes(hhmm)
-    return "morning" if m < 12 * 60 else "afternoon" if m < 17 * 60 else "evening"
+    return ("morning" if m < 12 * 60 else "noon" if m < 15 * 60 else "afternoon" if m < 18 * 60 else "evening")
+
+
+_PART_ALIASES = {
+    "morning": "morning", "সকাল": "morning", "সকালে": "morning",
+    "noon": "noon", "midday": "noon", "দুপুর": "noon", "দুপুরে": "noon",
+    "afternoon": "afternoon", "বিকেল": "afternoon", "বিকেলে": "afternoon", "বিকাল": "afternoon", "বিকালে": "afternoon",
+    "evening": "evening", "night": "evening", "সন্ধ্যা": "evening", "সন্ধ্যায়": "evening", "রাত": "evening", "রাতে": "evening",
+}
+
+
+def _part(value: str | None) -> str | None:
+    value = (value or "").strip().lower()
+    if not value:
+        return None
+    if value not in _PART_ALIASES:
+        raise BookingError("part_of_day must be morning, noon, afternoon or evening.")
+    return _PART_ALIASES[value]
 
 
 # ---------------------------------------------------------------------------
@@ -303,18 +321,29 @@ def availability(doctor_id: int, date: str | None = None, part: str | None = Non
     _purge_expired_holds()
     now = now_local()
     wanted = _parse_date(date)
-    part = (part or "").lower().strip() or None
+    part = _part(part)
     start = max(wanted or now.date(), now.date())
     result, note = [], ""
     for offset in range(SEARCH_DAYS):
         day = start + dt.timedelta(days=offset)
-        free = [t for t in slots_for_day(doc, day, now) if not part or part_of_day(t) == part]
+        all_free = slots_for_day(doc, day, now)
+        free = [t for t in all_free if not part or part_of_day(t) == part]
+        if offset == 0 and part and not free and all_free:
+            # The asked day has time, just not in that part of the day: tell the agent, it can offer both.
+            note = (f"No {part} slot on {date_label(day)}; other free times that day: "
+                    + ", ".join(time_label(t) for t in all_free[:limit]) + ".")
         if free:
             if wanted and day != wanted and not note:
                 note = f"No free slot on {date_label(wanted)}; the next free day is {date_label(day)}."
             result += [{"date": day.isoformat(), "time": t, "label": f"{date_label(day)}, {time_label(t)}"}
                        for t in free[:limit]]
             break
+    if not result and part:
+        # This doctor never sits at that part of the day (or it is full): offer the nearest other times instead.
+        other = availability(doctor_id, date, None, limit)
+        other["note"] = (f"{doc['name']} has no free {part} slot in the next {SEARCH_DAYS} days; "
+                         "the nearest free times at another part of the day are listed.")
+        return other
     if not result:
         note = f"No free slot in the next {SEARCH_DAYS} days."
     return {"doctor_id": doc["id"], "doctor": doc["name"], "department": doc["department"], "fee": doc["fee"],
@@ -400,6 +429,16 @@ def book(doctor_id: int, date: str, time: str, patient_name: str, patient_phone:
     phone = clean_phone(patient_phone)
     day, hhmm = _parse_date(date), _parse_hhmm(time)
     _purge_expired_holds()
+    # One booking per patient per doctor per day. Families often share one phone, so the name must match too.
+    same_patient = " ".join(name.lower().split())
+    for other in db.query("SELECT id, start_time, patient_name FROM appointments WHERE doctor_id = ? AND "
+                          "appt_date = ? AND patient_phone = ? AND status = 'booked'",
+                          (doc["id"], day.isoformat(), phone)):
+        if " ".join((other["patient_name"] or "").lower().split()) == same_patient:
+            raise BookingError(
+                f"{other['patient_name']} already has a booking with {doc['name']} on {date_label(day)} at "
+                f"{time_label(other['start_time'])} (serial {_serial(doc['id'], day.isoformat(), other['start_time'])}). "
+                "Ask whether to keep that one; to change the time, cancel it first.")
     held = db.query_one("SELECT id FROM appointments WHERE doctor_id = ? AND appt_date = ? AND start_time = ? "
                         "AND status = 'held' AND hold_ref = ?", (doc["id"], day.isoformat(), hhmm, hold_ref)) \
         if hold_ref else None
@@ -480,6 +519,37 @@ def appointments(business: str, date_from: str, date_to: str | None = None, doct
     return rows
 
 
+def booking_problem(doc: dict, appt_date: str, start_time: str) -> str:
+    """Why an existing booking no longer fits the doctor's current hours ('' if it still fits)."""
+    if not doc["active"]:
+        return "Doctor is switched off"
+    if appt_date in _leave_dates(doc["leave_dates"]):
+        return "Doctor is on leave that day"
+    try:
+        rows = parse_schedule(doc["schedule"])
+    except BookingError:
+        return ""
+    weekday, t = dt.date.fromisoformat(appt_date).weekday(), _minutes(start_time)
+    if not any(w == weekday and _minutes(a) <= t < _minutes(b) for w, a, b in rows):
+        return "Outside the doctor's hours"
+    return ""
+
+
+def schedule_conflicts(doctor_id: int) -> list[dict]:
+    """Upcoming bookings of one doctor that a leave day or an hours change has made invalid."""
+    doc = doctor(int(doctor_id))
+    if not doc:
+        return []
+    out = []
+    for r in appointments(doc["business"], now_local().date().isoformat(), doctor_id=doc["id"],
+                          include_cancelled=False):
+        if r["status"] == "booked":
+            problem = booking_problem(doc, r["appt_date"], r["start_time"])
+            if problem:
+                out.append({**r, "problem": problem})
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Agent tools (Gemini Live function calling)
 # ---------------------------------------------------------------------------
@@ -490,7 +560,9 @@ TOOL_DECLARATIONS = [
      "parameters": {"type": "OBJECT", "properties": {
          "doctor_id": {"type": "INTEGER", "description": "doctor_id from the DOCTORS list"},
          "date": {"type": "STRING", "description": "Wanted day as YYYY-MM-DD; omit for the earliest free day"},
-         "part_of_day": {"type": "STRING", "description": "morning, afternoon or evening; omit for any"}},
+         "part_of_day": {"type": "STRING", "description": (
+             "morning (সকাল, before 12), noon (দুপুর, 12-3 PM), afternoon (বিকেল, 3-6 PM) or evening "
+             "(সন্ধ্যা/রাত, after 6 PM); omit for any time")}},
          "required": ["doctor_id"]}},
     {"name": "hold_slot",
      "description": "Reserve the slot the caller just chose, for a few minutes, while you ask the patient's name.",
