@@ -95,6 +95,27 @@ def _hhmm(minutes: int) -> str:
     return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
+_BN_DIGITS = str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯")
+MONTHS_BN = ("জানুয়ারি", "ফেব্রুয়ারি", "মার্চ", "এপ্রিল", "মে", "জুন", "জুলাই", "আগস্ট", "সেপ্টেম্বর", "অক্টোবর",
+             "নভেম্বর", "ডিসেম্বর")
+_PART_BN = {"morning": "সকাল", "noon": "দুপুর", "afternoon": "বিকেল", "evening": "সন্ধ্যা"}
+
+
+def bn_num(value) -> str:
+    return str(value).translate(_BN_DIGITS)
+
+
+def spoken_when_bn(day: str, hhmm: str) -> str:
+    """'শনিবার, ১২ ডিসেম্বর, বিকেল ৪টা ২০' — said aloud by the local voice."""
+    d = dt.date.fromisoformat(day)
+    h, m = (int(x) for x in hhmm.split(":"))
+    part = _PART_BN[part_of_day(hhmm)]
+    if h >= 21 or h < 4:
+        part = "রাত"
+    clock = f"{bn_num(h % 12 or 12)}টা" + (f" {bn_num(m)}" if m else "")
+    return f"{WEEKDAY_BN[d.weekday()]}, {bn_num(d.day)} {MONTHS_BN[d.month - 1]}, {part} {clock}"
+
+
 def time_label(hhmm: str) -> str:
     h, m = map(int, hhmm.split(":"))
     part = "AM" if h < 12 else "PM"
@@ -119,6 +140,35 @@ _PART_ALIASES = {
     "afternoon": "afternoon", "বিকেল": "afternoon", "বিকেলে": "afternoon", "বিকাল": "afternoon", "বিকালে": "afternoon",
     "evening": "evening", "night": "evening", "সন্ধ্যা": "evening", "সন্ধ্যায়": "evening", "রাত": "evening", "রাতে": "evening",
 }
+
+
+_DAY_WORDS = (("পরশু", 2), ("আজকে", 0), ("আজ", 0), ("আগামীকাল", 1), ("কালকে", 1), ("কাল", 1),
+              ("day after tomorrow", 2), ("tomorrow", 1), ("today", 0))
+_WEEKDAY_WORDS = {**{w: i for i, w in enumerate(WEEKDAY_BN)},
+                  "বিষ্যুদবার": 3, "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3, "friday": 4,
+                  "saturday": 5, "sunday": 6}
+
+
+def when_from_text(text: str) -> tuple[str | None, str | None]:
+    """The day (YYYY-MM-DD) and part of day a caller mentioned, e.g. 'শনিবার বিকেলে' (None when not said)."""
+    t = (text or "").lower()
+    today = now_local().date()
+    day = None
+    for word, i in sorted(_WEEKDAY_WORDS.items(), key=lambda kv: -len(kv[0])):
+        if word in t:
+            day = today + dt.timedelta(days=(i - today.weekday()) % 7)
+            break
+    if day is None:
+        for word, add in _DAY_WORDS:
+            if re.search(r"(^|[\s,।?])" + re.escape(word), t):
+                day = today + dt.timedelta(days=add)
+                break
+    part = None
+    for word in sorted(_PART_ALIASES, key=len, reverse=True):
+        if re.search(r"(^|[\s,।?])" + re.escape(word), t):
+            part = _PART_ALIASES[word]
+            break
+    return (day.isoformat() if day else None), part
 
 
 def _part(value: str | None) -> str | None:
@@ -275,6 +325,39 @@ def doctor_directory(business: str) -> str:
                      + (f"; treats: {d['expertise']}" if d["expertise"] else "")
                      + f"; fee {d['fee']} Taka; sits: {schedule_summary(d['schedule'])}")
     return "\n".join(lines)
+
+
+def find_doctors(business: str, query: str, limit: int = 3) -> dict:
+    """Best-matching active doctors for a problem, department or name (for agents that cannot hold the whole
+    directory in their context, like the local model). Bangla-aware: 'মাথা' matches 'মাথাব্যথা'."""
+    import rag
+    q = (query or "").strip().lower()
+    words = {w for w in rag.tokens(q) if len(w) >= 2} | {w for w in re.split(r"[\s,।?]+", q) if len(w) >= 2}
+    scored = []
+    for d in doctors(business, active_only=True):
+        dept, exp, name = (d["department"] or "").lower(), (d["expertise"] or "").lower(), (d["name"] or "").lower()
+        score = sum(2 for w in words if w in dept) + sum(1 for w in words if w in exp) + sum(3 for w in words if w in name)
+        if score:
+            scored.append((score, d))
+    scored.sort(key=lambda x: -x[0])
+    found = [{"doctor_id": d["id"], "name": d["name"], "department": d["department"], "treats": d["expertise"],
+              "fee": d["fee"], "sits": schedule_summary(d["schedule"])} for _, d in scored[:limit]]
+    out: dict = {"doctors": found}
+    if not found:
+        out["note"] = "No doctor matched. Departments: " + ", ".join(departments(business))
+    return out
+
+
+FIND_DOCTORS_DECL = {
+    "name": "find_doctors",
+    "description": ("Find doctors for the caller's problem, a department or a doctor's name. Returns doctor_id, "
+                    "department, what they treat, fee and the days/hours they sit. Call it before "
+                    "check_availability whenever you do not know the doctor_id."),
+    "parameters": {"type": "OBJECT", "properties": {
+        "query": {"type": "STRING", "description": "The problem in the caller's words (e.g. 'মাথা ব্যথা'), "
+                                                   "a department (e.g. 'Cardiology') or a doctor's name"}},
+        "required": ["query"]},
+}
 
 
 # ---------------------------------------------------------------------------
@@ -601,6 +684,8 @@ def run_tool(name: str, args: dict, ctx: dict) -> dict:
     args = args or {}
     business = ctx.get("business") or "default"
     try:
+        if name == "find_doctors":
+            return find_doctors(business, args.get("query", ""))
         if name == "check_availability":
             return availability(args.get("doctor_id"), args.get("date"), args.get("part_of_day"))
         if name == "hold_slot":
@@ -623,22 +708,37 @@ def run_tool(name: str, args: dict, ctx: dict) -> dict:
         return {"status": "failed", "error": f"bad arguments: {exc}"}
 
 
-def agent_instructions(business: str, caller_phone: str = "") -> str:
-    """The booking part of the agent's instructions: today, the caller, the doctors and the rules."""
+def agent_instructions(business: str, caller_phone: str = "", compact: bool = False) -> str:
+    """The booking part of the agent's instructions: today, the caller, the doctors and the rules.
+    compact=True (small local models): departments only — the agent looks doctors up with find_doctors."""
     directory = doctor_directory(business)
     if not directory:
         return ""
     now = now_local()
+    if compact:
+        doctors_part = ("\n\nDEPARTMENTS: " + ", ".join(departments(business))
+                        + "\nYou do NOT have the doctor list in memory: call find_doctors with the caller's problem "
+                          "(or a department / doctor name) to get doctor_id, days and fee. Never guess a doctor_id, "
+                          "a doctor's name or their days.")
+    else:
+        doctors_part = "\n\nDOCTORS (use doctor_id in the booking tools):\n" + directory
     return (
         f"\n\nTODAY is {WEEKDAY_NAMES[now.weekday()]} {now.date().isoformat()} ({WEEKDAY_BN[now.weekday()]}), "
         f"time {now.strftime('%H:%M')} Bangladesh time. Work out dates like 'কাল', 'পরশু' or 'রবিবার' from this."
+        + "\nNEXT DAYS: " + ", ".join(
+            f"{'কাল ' if i == 1 else 'পরশু ' if i == 2 else ''}{WEEKDAY_BN[d.weekday()]} = {d.isoformat()}"
+            for i, d in ((i, now.date() + dt.timedelta(days=i)) for i in range(1, 8)))
         + (f"\nThe caller's phone number is {caller_phone}." if caller_phone else "")
-        + "\n\nDOCTORS (use doctor_id in the booking tools):\n" + directory
+        + doctors_part
         + "\n\nAPPOINTMENT BOOKING — follow these steps, keep the conversation moving, never leave silence:\n"
-          "1. Find the right doctor. From symptoms suggest a department/doctor from the list (never diagnose). "
-          "If unclear, ask one short question.\n"
-          "2. As soon as the doctor is known, say a short 'জি, দেখছি কখন খালি আছে…' and call check_availability "
-          "— if the caller named a day (আজ, কাল, রবিবার…) ALWAYS pass it as date (YYYY-MM-DD). Offer at most two "
+        + ("1. Find the right doctor: call find_doctors with the caller's problem, then suggest the best match "
+           "(never diagnose). If unclear, ask one short question.\n" if compact else
+           "1. Find the right doctor. From symptoms suggest a department/doctor from the list (never diagnose). "
+           "If unclear, ask one short question.\n")
+        + ("2. As soon as the doctor is known, call check_availability right away (say nothing before it) "
+           if compact else
+           "2. As soon as the doctor is known, say a short 'জি, দেখছি কখন খালি আছে…' and call check_availability ")
+        + "— if the caller named a day (আজ, কাল, রবিবার…) ALWAYS pass it as date (YYYY-MM-DD). Offer at most two "
           "or three slots in one sentence, using the day the tool returned.\n"
           "3. When the caller picks a slot, IMMEDIATELY call hold_slot WITHOUT saying anything first (it takes a few "
           "milliseconds). Only after it returns 'held', say this ONCE — never repeat it in the same turn — asking "
@@ -663,11 +763,14 @@ def agent_instructions(business: str, caller_phone: str = "") -> str:
           "আসবেন'). Then ask if they need anything else. If a tool returns 'failed', explain briefly and offer the "
           "next free slot — never pretend it worked.\n"
           "8. Existing appointments: find_my_appointments; cancel only after the caller confirms.\n"
-          "DOCTOR DAYS AND TIMES: the DOCTORS list above has every doctor's days ('sits:') — answer 'কবে বসেন?' "
-          "from it directly, and use check_availability for free times. Never use search_knowledge for a doctor's "
-          "schedule, and never say a schedule is unknown when it is in the list. If the asked day has no doctor, "
-          "say who sits on the nearest day.\n"
-          "EMERGENCY: if the caller describes severe chest pain happening now, breathing difficulty, "
+        + ("DOCTOR DAYS AND TIMES: find_doctors returns each doctor's days ('sits') — answer 'কবে বসেন?' from it, "
+           "and use check_availability for free times. If the asked day has no doctor, say who sits on the "
+           "nearest day.\n" if compact else
+           "DOCTOR DAYS AND TIMES: the DOCTORS list above has every doctor's days ('sits:') — answer 'কবে বসেন?' "
+           "from it directly, and use check_availability for free times. Never use search_knowledge for a doctor's "
+           "schedule, and never say a schedule is unknown when it is in the list. If the asked day has no doctor, "
+           "say who sits on the nearest day.\n")
+        + "EMERGENCY: if the caller describes severe chest pain happening now, breathing difficulty, "
           "unconsciousness, heavy bleeding or stroke signs, say ONCE that they should go to the emergency "
           "department or call 999 now. If they then say it is not an emergency or still want an appointment, "
           "book it normally with the right specialist — do not repeat the warning."

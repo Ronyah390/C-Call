@@ -356,12 +356,110 @@ def local_stt(cfg, wav: bytes, language: str = "bn") -> str:
         return (json.loads(resp.read().decode("utf-8")).get("text") or "").strip()
 
 
-def local_chat_stream(cfg, messages: list, max_tokens: int = 200):
-    """Yield text deltas from the GPU server's Ollama (OpenAI-compatible SSE)."""
-    body = json.dumps({"model": cfg.local_model, "messages": messages, "stream": True,
-                       "max_tokens": max_tokens, "temperature": 0.4,
-                       # no hidden "thinking": it wastes the token budget and adds ~1 s per reply
-                       "reasoning_effort": "none"}).encode("utf-8")
+def openai_tool(decl: dict) -> dict:
+    """A Gemini-style function declaration (types in capitals) as an OpenAI/Ollama tool."""
+    def conv(s):
+        out = {k: v for k, v in s.items() if k not in ("type", "properties", "items")}
+        out["type"] = str(s.get("type", "OBJECT")).lower()
+        if "properties" in s:
+            out["properties"] = {k: conv(v) for k, v in s["properties"].items()}
+        if "items" in s:
+            out["items"] = conv(s["items"])
+        return out
+    return {"type": "function", "function": {
+        "name": decl["name"], "description": decl.get("description", ""),
+        "parameters": conv(decl.get("parameters") or {"type": "OBJECT", "properties": {}})}}
+
+
+_Q = '<|"|>'
+
+
+def _gemma_value(s: str, i: int):
+    """Parse one value of Gemma's tool-call syntax at s[i]; returns (value, next index)."""
+    while i < len(s) and s[i] in " \n":
+        i += 1
+    if s.startswith(_Q, i):
+        j = s.find(_Q, i + len(_Q))
+        j = len(s) if j < 0 else j
+        return s[i + len(_Q):j], j + len(_Q)
+    if i < len(s) and s[i] == '"':
+        j = s.find('"', i + 1)
+        j = len(s) if j < 0 else j
+        return s[i + 1:j], j + 1
+    if i < len(s) and s[i] == "{":
+        obj, i = {}, i + 1
+        while i < len(s) and s[i] != "}":
+            if s[i] in ", \n":
+                i += 1
+                continue
+            k = s.find(":", i)
+            if k < 0:
+                break
+            key = s[i:k].strip().strip('"')
+            obj[key], i = _gemma_value(s, k + 1)
+        return obj, i + 1
+    if i < len(s) and s[i] == "[":
+        arr, i = [], i + 1
+        while i < len(s) and s[i] != "]":
+            if s[i] in ", \n":
+                i += 1
+                continue
+            v, i = _gemma_value(s, i)
+            arr.append(v)
+        return arr, i + 1
+    m = re.match(r"[^,}\]\n]*", s[i:])
+    raw = m.group(0).strip()
+    for conv in (int, float):
+        try:
+            return conv(raw), i + m.end()
+        except ValueError:
+            pass
+    return {"true": True, "false": False, "null": None}.get(raw, raw), i + m.end()
+
+
+def parse_text_tool_calls(text: str, names) -> list[dict]:
+    """Tool calls a model wrote as text, Gemma style: call:name{key:<|"|>v<|"|>,n:3} (markers may be stripped)."""
+    out = []
+    pat = re.compile(r"(?:call:)?\s*(" + "|".join(map(re.escape, names)) + r")\s*(?=\{)")
+    pos = 0
+    while (m := pat.search(text, pos)):
+        args, pos = _gemma_value(text, m.end())
+        out.append({"id": "", "name": m.group(1), "arguments": json.dumps(args if isinstance(args, dict) else {},
+                                                                         ensure_ascii=False)})
+    return out
+
+
+def local_chat_stream(cfg, messages: list, max_tokens: int = 200, tools: list | None = None):
+    """Yield text deltas from the GPU server's Ollama (OpenAI-compatible SSE).
+    With `tools`, a final {"tool_calls": [{"id", "name", "arguments"}]} dict is yielded if the model calls any."""
+    req = {"model": cfg.local_model, "messages": messages, "stream": True,
+           "max_tokens": max_tokens, "temperature": 0.15 if tools else 0.4,
+           # no hidden "thinking": it wastes the token budget and adds ~1 s per reply
+           "reasoning_effort": "none"}
+    if tools:
+        req["tools"] = tools
+    body = json.dumps(req).encode("utf-8")
+    calls: dict[int, dict] = {}
+    names = [t["function"]["name"] for t in tools or []]
+    # Some models (Gemma-style templates) write the call as text: hold back anything that may be one.
+    start = re.compile(r"(?:<\|tool_call>|call:|\b(?:" + "|".join(map(re.escape, names)) + r")\s*\{)") if names else None
+    pending, in_call = "", False
+
+    def feed(text: str):
+        nonlocal pending, in_call
+        pending += text
+        if in_call or start is None:
+            return "" if in_call else pending
+        m = start.search(pending)
+        if m:
+            in_call = True
+            said, pending = pending[:m.start()], pending[m.start():]
+            return said
+        tail = re.search(r"[<|A-Za-z_:]*$", pending)          # a call may be starting at the end
+        cut = tail.start() if tail else len(pending)
+        said, pending = pending[:cut], pending[cut:]
+        return said
+
     with _local_req(cfg, "/v1/chat/completions", body, "application/json", timeout=120) as resp:
         for raw in resp:
             line = raw.decode("utf-8", errors="replace").strip()
@@ -377,9 +475,27 @@ def local_chat_stream(cfg, messages: list, max_tokens: int = 200):
             if "error" in obj:
                 raise AgentError(f"Model error: {obj['error']}")
             for choice in obj.get("choices", []):
-                delta = (choice.get("delta") or {}).get("content")
-                if delta:
-                    yield delta
+                d = choice.get("delta") or {}
+                if d.get("content"):
+                    said = feed(d["content"])
+                    if said:
+                        yield said
+                for tc in d.get("tool_calls") or []:
+                    slot = calls.setdefault(tc.get("index", len(calls)), {"id": "", "name": "", "arguments": ""})
+                    slot["id"] = tc.get("id") or slot["id"]
+                    fn = tc.get("function") or {}
+                    slot["name"] += fn.get("name") or ""
+                    args = fn.get("arguments")
+                    slot["arguments"] += args if isinstance(args, str) else (json.dumps(args) if args else "")
+    found = [calls[i] for i in sorted(calls)]
+    if in_call:
+        found += parse_text_tool_calls(pending, names)
+        if not found:                                  # it was not a call after all
+            yield pending
+    elif pending:
+        yield pending
+    if found:
+        yield {"tool_calls": found}
 
 
 def local_tts_pcm(cfg, text: str):
@@ -662,11 +778,122 @@ def retrieve_context(cfg: AgentConfig, heard: str, history: list | None = None) 
         return ""                                         # never break a call because of search
 
 
-def brain_stream(cfg: AgentConfig, history: list, wav: bytes | None = None, text: str | None = None):
+def local_booking_ctx(cfg: AgentConfig, caller_phone: str = "", call_id=None) -> dict:
+    """Per-call state for the local brain's booking tools (same shape as the Live agent's)."""
+    import booking
+    use = bool(cfg.booking and cfg.kb and booking.doctors(cfg.kb, active_only=True))
+    return {"business": cfg.kb, "caller_phone": caller_phone, "call_id": call_id,
+            "hold_ref": booking.new_hold_ref() if use else "", "booking": use, "log": []}
+
+
+def _tool_brief(name: str, args: dict, result: dict) -> str:
+    brief = {k: result[k] for k in ("status", "error", "when", "serial", "fee", "note", "appointment_id")
+             if result.get(k)}
+    if "slots" in result:
+        brief["slots"] = [f"{s.get('date', '')} {s.get('time', '')} ({s.get('label', '')})" for s in result["slots"]]
+    for key in ("doctors", "appointments"):
+        if key in result:
+            brief[key] = result[key]
+    return f"{name} {json.dumps(args, ensure_ascii=False)} → {json.dumps(brief, ensure_ascii=False)}"
+
+
+LOCAL_TOOL_ROUNDS = 4
+
+
+def _read_back_done(ctx: dict, args: dict) -> bool:
+    """The first book_appointment with a set of details only asks the model to read them back; the same details
+    again in a LATER turn (after the caller said yes) are booked. Small models otherwise book without asking."""
+    import booking
+    phone = args.get("patient_phone") or ctx.get("caller_phone") or ""
+    try:
+        phone = booking.clean_phone(phone)
+    except Exception:
+        pass
+    name = " ".join(str(args.get("patient_name", "")).split())
+    key = json.dumps([args.get("doctor_id"), args.get("date"), args.get("time"), name.lower(), phone],
+                     ensure_ascii=False)
+    prev, heard = ctx.get("prev_reply", ""), ctx.get("heard", "")
+    if name and name.split()[0] in prev and "?" in prev and _YES.search(heard) and not _NO.search(heard):
+        ctx["readback"] = None                     # the model read the details back on its own and got a yes
+        return True
+    if ctx.get("readback") == key and ctx.get("readback_turn") != ctx.get("turn"):
+        ctx["readback"] = None
+        return True
+    ctx["readback"], ctx["readback_turn"], ctx["readback_args"] = key, ctx.get("turn"), dict(args)
+    return False
+
+
+_YES = re.compile(r"(^|[\s,।!])(হ্যাঁ|হ্যা|হা|জি|জ্বি|ঠিক আছে|ঠিক|আচ্ছা|করেন|করুন|দেন|দিন|কনফার্ম|yes|yeah|ok|okay|sure)"
+                  r"($|[\s,।!?])", re.I)
+_NO = re.compile(r"(^|[\s,।!])(না|নাহ|ভুল|বাদ|দাঁড়ান|no|wrong|wait)($|[\s,।!?])", re.I)
+
+
+def _slot_held_not_booked(ctx: dict) -> bool:
+    for entry in reversed(ctx["log"]):
+        if entry.startswith("book_appointment") and '"booked"' in entry:
+            return False
+        if entry.startswith("hold_slot") and '"held"' in entry:
+            return True
+    return False
+
+
+def _book_on_yes(cfg, ctx: dict, heard: str, msgs: list) -> str:
+    """The caller said yes right after the details were read back: make the booking before the model speaks
+    (small models often only SAY it is booked). Returns a note for the model with the real result, or ""."""
+    import booking
+    if not (_YES.search(heard) and not _NO.search(heard)):
+        return ""
+    if ctx.get("readback") and ctx.get("readback_turn") == ctx["turn"] - 1:
+        args = ctx["readback_args"]
+    elif "?" in ctx.get("prev_reply", "") and _slot_held_not_booked(ctx):
+        # the model read the details back itself: ask it only for the booking call, with those details
+        ask = msgs[:-1] + [{"role": "user", "content": msgs[-1]["content"] + (
+            "\n\n(System: the caller has just confirmed the details you read back. Call book_appointment now "
+            "with exactly those details. Do not say anything.)")}]
+        tool = [openai_tool(d) for d in booking.TOOL_DECLARATIONS if d["name"] == "book_appointment"]
+        calls = []
+        for delta in local_chat_stream(cfg, ask, max_tokens=120, tools=tool):
+            if isinstance(delta, dict):
+                calls = [c for c in delta["tool_calls"] if c["name"] == "book_appointment"]
+        if not calls:
+            return ""
+        try:
+            args = json.loads(calls[0]["arguments"] or "{}")
+        except ValueError:
+            return ""
+    else:
+        return ""
+    t0 = time.monotonic()
+    result = booking.run_tool("book_appointment", args, ctx)
+    result.pop("appointment_id", None)
+    ctx["readback"] = None
+    log = _tool_brief("book_appointment", args, result)
+    ctx["log"].append(log)
+    if ctx.get("on_tool"):
+        ctx["on_tool"]("book_appointment", log, int((time.monotonic() - t0) * 1000))
+    if result.get("status") == "booked":
+        try:                                   # the confirmation is fixed: say it without another model call
+            ctx["booked_say"] = (
+                f"ধন্যবাদ, আপনার অ্যাপয়েন্টমেন্ট কনফার্ম হয়েছে। সিরিয়াল নম্বর {booking.bn_num(result.get('serial', ''))}, "
+                f"{booking.spoken_when_bn(args['date'], args['time'])}"
+                + (f", ফি {booking.bn_num(result['fee'])} টাকা" if result.get("fee") else "")
+                + "। দয়া করে সময়মতো, পনেরো মিনিট আগে চলে আসবেন। আর কিছু লাগবে?")
+        except Exception:
+            ctx["booked_say"] = ""
+        return ("THE CALLER SAID YES AND THE APPOINTMENT IS NOW BOOKED (do not call book_appointment again): "
+                + json.dumps(result, ensure_ascii=False) + ". Thank them, tell the serial, day, time and fee, ask them "
+                "to come 15 minutes early, and ask if they need anything else.")
+    return ("BOOKING FAILED: " + json.dumps(result, ensure_ascii=False)
+            + ". Tell the caller briefly and offer the next step.")
+
+
+def brain_stream(cfg: AgentConfig, history: list, wav: bytes | None = None, text: str | None = None,
+                 ctx: dict | None = None):
     """Stream the agent's raw answer (HEARD/REPLY format) for this turn.
 
     history: list of (heard, reply) tuples from earlier turns.
     Either `wav` (caller audio) or `text` (typed test question) is the new turn.
+    ctx (local brain): booking state from local_booking_ctx(); its "on_tool" callback gets (name, log, ms).
     """
     if cfg.brain_provider == "local":
         heard = text if text is not None else local_stt(cfg, wav or b"")
@@ -674,21 +901,109 @@ def brain_stream(cfg: AgentConfig, history: list, wav: bytes | None = None, text
             yield "REPLY: \nHEARD: "
             return
         msgs = [{"role": "system", "content": cfg.full_system_prompt(plain=True)}]
+        tools = None
+        state = ""                                   # per-turn facts go in the last message, so the
+        if ctx and ctx.get("booking"):               # system prompt stays the same and Ollama reuses its cache
+            ctx["turn"] = ctx.get("turn", 0) + 1
+            ctx["heard"], ctx["prev_reply"] = heard, (history[-1][1] if history else "")
+            import booking
+            msgs[0]["content"] += booking.agent_instructions(ctx["business"], ctx.get("caller_phone", ""), compact=True)
+            msgs[0]["content"] += ("\nUse the tools by calling them (never write a tool call as text). "
+                                   "Dates in tools are YYYY-MM-DD, times HH:MM 24 hour.")
+            # Small models often skip the lookup: do it for them from the caller's own words.
+            chosen = any(e.startswith(("check_availability", "hold_slot")) for e in ctx["log"])
+            matched = [] if chosen else booking.find_doctors(ctx["business"], heard).get("doctors") or []
+            shown = ctx.setdefault("shown_doctors", set())
+            if matched and not {d["doctor_id"] for d in matched} <= shown:
+                shown.update(d["doctor_id"] for d in matched)
+                ctx["log"].append(_tool_brief("find_doctors", {"query": heard}, {"doctors": matched}))
+            if ctx["log"]:
+                state += ("TOOL RESULTS EARLIER IN THIS CALL (the booking state so far):\n"
+                          + "\n".join(ctx["log"][-6:]) + "\n\n")
+            tools = [openai_tool(d) for d in [booking.FIND_DOCTORS_DECL, *booking.TOOL_DECLARATIONS]]
         found = retrieve_context(cfg, heard, history)
         if found:
-            msgs[0]["content"] += (
-                "\n\nRELEVANT BUSINESS INFORMATION (searched from the knowledge base for this question; "
-                "answer from it, and if it does not contain the answer say a representative will confirm):\n"
-                + found)
+            state += ("RELEVANT BUSINESS INFORMATION (searched from the knowledge base for this question; "
+                      "answer from it, and if it does not contain the answer say a representative will confirm):\n"
+                      + found + "\n\n")
+        if cfg.greeting.strip():                     # it was already said: the model must not greet again
+            msgs.append({"role": "assistant", "content": cfg.greeting.strip()})
         for h, r in history:
             msgs.append({"role": "user", "content": h})
             msgs.append({"role": "assistant", "content": r})
         note = ("(Reply ONLY in English, in English letters.)" if caller_language(heard) == "en"
                 else "(Reply ONLY in Bangla; write any English word in Bangla letters.)")
-        msgs.append({"role": "user", "content": f"{heard}\n\n{note}"})
+        if tools:
+            note += (" (Booking: never make up doctors, days or free times — call find_doctors / check_availability "
+                     "to know them, hold_slot when a time is chosen, book_appointment only after the caller "
+                     "confirms. Call the tool now, in this reply, not later.)")
+        msgs.append({"role": "user", "content": (f"[{state.strip()}]\n\nCALLER SAID: " if state else "")
+                                                + f"{heard}\n\n{note}"})
+        if tools:
+            just_booked = _book_on_yes(cfg, ctx, heard, msgs)
+            say = ctx.pop("booked_say", "")
+            if say and caller_language(heard) != "en":
+                yield "REPLY: " + say + "\nHEARD: " + heard
+                return
+            if just_booked:
+                msgs[-1]["content"] = f"[{just_booked}]\n\n" + msgs[-1]["content"]
+                tools = [t for t in tools if t["function"]["name"] != "book_appointment"]
         yield "REPLY: "
-        for delta in local_chat_stream(cfg, msgs):
-            yield delta.replace("HEARD:", "")
+        nudged = False
+        for round_no in range(LOCAL_TOOL_ROUNDS + 1):
+            said, calls = "", []
+            for delta in local_chat_stream(cfg, msgs, tools=tools if round_no < LOCAL_TOOL_ROUNDS else None):
+                if isinstance(delta, dict):
+                    calls = delta["tool_calls"]
+                else:
+                    said += delta
+                    yield delta.replace("HEARD:", "")
+            if not calls:
+                # "জি, দেখছি…" and then nothing: small models announce the lookup but forget to make it.
+                if (tools and round_no < LOCAL_TOOL_ROUNDS and not nudged
+                        and re.search(r"(দেখছি|চেক করছি|ধরে রাখছি|বুক করছি|খুঁজছি|checking|let me check)[^।?!]{0,25}$",
+                                      said.strip())):
+                    nudged = True
+                    msgs.append({"role": "assistant", "content": said})
+                    msgs.append({"role": "user", "content": "(System: you said you would check — call the needed "
+                                                            "tool now, then answer the caller with its result.)"})
+                    yield " "
+                    continue
+                break
+            if said and not said.rstrip().endswith(("।", "?", "!", ".")):
+                yield " "
+            import booking
+            msgs.append({"role": "assistant", "content": said or None, "tool_calls": [
+                {"id": c["id"] or f"call_{round_no}_{i}", "type": "function",
+                 "function": {"name": c["name"], "arguments": c["arguments"] or "{}"}} for i, c in enumerate(calls)]})
+            for i, c in enumerate(calls):
+                t0 = time.monotonic()
+                try:
+                    args = json.loads(c["arguments"] or "{}")
+                except ValueError:
+                    args = {}
+                args = args if isinstance(args, dict) else {}
+                if c["name"] == "check_availability":
+                    # the caller said the day ("শনিবার বিকেলে") but the small model left it out
+                    day, part = booking.when_from_text(heard)
+                    if day and not args.get("date"):
+                        args["date"] = day
+                    if part and not args.get("part_of_day"):
+                        args["part_of_day"] = part
+                if c["name"] == "book_appointment" and not _read_back_done(ctx, args):
+                    result = {"status": "not_booked_yet", "next": (
+                        "Before booking, read the details back to the caller in one sentence — doctor, day, time, "
+                        "patient name and phone number — and ask 'ঠিক আছে?'. Book only after they say yes.")}
+                else:
+                    result = booking.run_tool(c["name"], args, ctx)
+                if c["name"] == "book_appointment":
+                    result.pop("appointment_id", None)    # small models read it out as the serial
+                log = _tool_brief(c["name"], args, result)
+                ctx["log"].append(log)
+                if ctx.get("on_tool"):
+                    ctx["on_tool"](c["name"], log, int((time.monotonic() - t0) * 1000))
+                msgs.append({"role": "tool", "tool_call_id": c["id"] or f"call_{round_no}_{i}",
+                             "content": json.dumps(result, ensure_ascii=False)})
         yield "\nHEARD: " + heard
         return
     system = cfg.full_system_prompt()
@@ -777,6 +1092,21 @@ class AgentSession:
         self._last_turn_end = 0.0
         self._turn_fillers: list[bytes] = []   # "জি…/হ্যাঁ…" clips said the instant the caller stops
         self._last_turn_filler = -1
+        self.caller_phone = ""                 # set by call_runner: bookings default to this number
+        self.db_call_id = None                 # bookings are linked to this call
+        self.ctx: dict | None = None           # local brain booking state (created on the first turn)
+
+    def _booking_ctx(self, call) -> dict | None:
+        if self.cfg.brain_provider != "local":
+            return None
+        if self.ctx is None:
+            self.ctx = local_booking_ctx(self.cfg, self.caller_phone, self.db_call_id)
+
+            def on_tool(name, log, ms):
+                kind = "ai_booking" if name in ("book_appointment", "cancel_appointment") else "ai_tool"
+                call._emit(kind, detail=log, response_ms=ms)
+            self.ctx["on_tool"] = on_tool
+        return self.ctx
 
     # -- greeting is prepared while the phone rings -------------------------
     def prepare(self) -> None:
@@ -925,7 +1255,7 @@ class AgentSession:
                 return split_answer(txt)[1]
 
             history = [(t.heard, t.reply) for t in self.history[-self.cfg.max_history_turns:]]
-            for delta in brain_stream(self.cfg, history, wav=wav):
+            for delta in brain_stream(self.cfg, history, wav=wav, ctx=self._booking_ctx(call)):
                 if gen != self._speaking_gen:
                     break
                 raw += delta
@@ -1118,6 +1448,12 @@ class AgentSession:
             stop.set()
             send_thread.join(timeout=1)
             result.last_node_id = None
+            if self.ctx and self.ctx.get("hold_ref"):
+                try:
+                    import booking
+                    booking.release_holds(self.ctx["hold_ref"])     # unconfirmed slot holds are freed at hang-up
+                except Exception:
+                    pass
 
 
 # ---------------------------------------------------------------------------
@@ -1126,6 +1462,12 @@ class AgentSession:
 
 def test_reply(cfg: AgentConfig, user_text: str) -> tuple[str, int]:
     t0 = time.monotonic()
-    text = "".join(brain_stream(cfg, [], text=user_text))
+    ctx = local_booking_ctx(cfg) if cfg.brain_provider == "local" else None
+    try:
+        text = "".join(brain_stream(cfg, [], text=user_text, ctx=ctx))
+    finally:
+        if ctx and ctx.get("hold_ref"):
+            import booking
+            booking.release_holds(ctx["hold_ref"])
     reply = split_answer(text)[1].replace("[END]", "").strip()
     return reply, int((time.monotonic() - t0) * 1000)

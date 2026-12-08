@@ -154,7 +154,7 @@
     <div class="who">AI receptionist · {{ agent.label }}</div>
     {% if not sip_ready %}<div class="warn-line"><i class="ti ti-alert-triangle"></i> Phone line not set up. <a href="{{ url_for('settings') }}">Open Settings</a></div>
     {% elif agent.problem %}<div class="warn-line"><i class="ti ti-alert-triangle"></i> {{ agent.problem }}</div>
-    {% elif not agent.can_book %}<div class="warn-line"><i class="ti ti-alert-triangle"></i> This mode answers calls but can't book. Choose Gemini Live audio in <a href="{{ url_for('settings') }}#ai-settings">Settings</a>.</div>
+    {% elif not agent.can_book %}<div class="warn-line"><i class="ti ti-alert-triangle"></i> This mode answers calls but can't book. Choose Gemini Live audio or the local model in <a href="{{ url_for('settings') }}#ai-settings">Settings</a>.</div>
     {% elif business != active_business %}<div class="meta">Calls started here book into “{{ business }}”. Other AI calls use “{{ active_business }}”.</div>
     {% else %}<div class="meta">Checks free slots, holds one while it confirms with the caller, then books it here.</div>{% endif %}
   </div>

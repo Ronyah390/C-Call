@@ -434,5 +434,7 @@ def start_ai_call(number: str, *, name: str = "", kb: str = "") -> int:
         session.db_call_id = call_id                    # bookings are linked to this call
     else:
         session = AgentSession(cfg)
+        session.caller_phone = normalized              # local brain: same booking tools as Gemini Live
+        session.db_call_id = call_id
     _executor.submit(_run_ivr_thread, call_id, dial_target, None, sip, session)
     return call_id

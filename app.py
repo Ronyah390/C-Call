@@ -1390,7 +1390,7 @@ def appointments_page():
         "mode": cfg.brain_provider,
         "label": call_runner._brain_label(cfg),
         "problem": cfg.missing_key(),
-        "can_book": cfg.brain_provider == "gemini_live",
+        "can_book": cfg.brain_provider in ("gemini_live", "local"),
     }
     recent_calls = db.query(
         "SELECT c.id, c.number, c.status, c.talk_seconds, c.started_at, ct.name AS contact_name "
