@@ -1529,12 +1529,90 @@ def realestate_page():
             "unit": u["unit_en"], "price": _words(u["price"], False), "down": _words(u["down"], False),
             "monthly": [(m, _words(v, False).replace("Tk ", "")) for m, v in u["monthly"].items()],
             "one_time": _words(u["one_time"], False) if u["one_time"] else "—"})
+    projs = realestate.projects(business) if business else []
+    for pr in projs:
+        prices = [u["price"] for u in pr["unit_list"]]
+        pr["range"] = (_words(min(prices), False) + (f" – {_words(max(prices), False)}" if max(prices) != min(prices) else "")
+                       ) if prices else "No units yet"
+        pr["plan"] = plans.get(pr["name_en"], [])
     cfg = call_runner.ai_agent_config()
     return render_template(
         "realestate.html", business=business, businesses=realestate.businesses(), profile=prof,
         leads=leads, callbacks=cbs, pending=sum(1 for c in cbs if c["status"] == "pending"),
-        docs=docs, plans=plans, sample=any(d["source"] == "sample" for d in docs), has_live_key=bool(cfg.gemini_api_key),
+        docs=docs, general=[d for d in docs if not str(d.get('source', '')).startswith('project')],
+        plans=plans, projects=projs, kinds=realestate.KINDS, sample=any(d["source"] == "sample" for d in docs), has_live_key=bool(cfg.gemini_api_key),
         expert_minutes=realestate.EXPERT_MINUTES, tab=request.args.get("tab") or "callbacks")
+
+
+@app.route("/realestate/company", methods=["POST"])
+def realestate_company():
+    import realestate
+    name = request.form.get("company_en", "").strip()
+    if not name:
+        flash("Give the company a name.", "error")
+        return redirect(url_for("realestate_page"))
+    business = realestate.new_company(name, request.form.get("company_bn", ""))
+    flash(f"Created “{name}”. Add its projects next.", "success")
+    return redirect(url_for("realestate_project_edit", kb=business))
+
+
+@app.route("/realestate/projects/new")
+@app.route("/realestate/projects/<int:project_id>")
+def realestate_project_edit(project_id: int | None = None):
+    import realestate
+    business = _re_business()
+    proj = realestate.project(project_id) if project_id else None
+    if project_id and (not proj or proj["business"] != business):
+        flash("That project was not found.", "error")
+        return redirect(url_for("realestate_page", kb=business, tab="projects"))
+    return render_template("realestate_project.html", business=business, project=proj, kinds=realestate.KINDS,
+                           profile=realestate.profile(business))
+
+
+@app.route("/realestate/projects/save", methods=["POST"])
+def realestate_project_save():
+    import realestate
+    business = _re_business()
+    project_id = request.form.get("project_id", type=int)
+    f = request.form
+    units = [{"en": en, "bn": bn, "price": price} for en, bn, price in
+             zip(f.getlist("unit_en"), f.getlist("unit_bn"), f.getlist("unit_price"))]
+    data = {k: f.get(k, "") for k in ("name_en", "name_bn", "kind", "location", "details", "offer_bn", "offer_en",
+                                      "booking_money", "down_pct", "terms", "one_time_pct", "note_bn", "note_en")}
+    data["units"], data["active"] = units, bool(f.get("active"))
+    try:
+        project_id = realestate.save_project(business, data, project_id)
+        out = realestate.sync_project(business, project_id)
+        msg = (f"Saved “{data['name_en']}”. The knowledge base and the AI's price list are updated: calls use it "
+               "from their next question.")
+        if not out["embedded"]:
+            msg += " (The AI server is off, so search uses keywords until it is back — then press Re-sync.)"
+        flash(msg, "success")
+    except Exception as exc:
+        flash(f"Not saved: {exc}", "error")
+        return redirect(url_for("realestate_project_edit", project_id=project_id, kb=business) if project_id
+                        else url_for("realestate_project_edit", kb=business))
+    return redirect(url_for("realestate_page", kb=business, tab="projects"))
+
+
+@app.route("/realestate/projects/<int:project_id>/delete", methods=["POST"])
+def realestate_project_delete(project_id: int):
+    import realestate
+    business = _re_business()
+    realestate.delete_project(business, project_id)
+    flash("Project deleted. The AI no longer offers it.", "success")
+    return redirect(url_for("realestate_page", kb=business, tab="projects"))
+
+
+@app.route("/realestate/projects/resync", methods=["POST"])
+def realestate_projects_resync():
+    import realestate
+    business = _re_business()
+    for pr in realestate.projects(business):
+        realestate.sync_project(business, pr["id"], catalog=False)
+    realestate.rebuild_catalog(business)
+    flash("All projects re-synced to the knowledge base.", "success")
+    return redirect(url_for("realestate_page", kb=business, tab="projects"))
 
 
 @app.route("/realestate/sample", methods=["POST"])

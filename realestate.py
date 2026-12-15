@@ -104,7 +104,8 @@ HOW THE CALL GOES
    benefits. Suggest at most two projects. Match the budget: never push a project far above what they said.
 4. Call save_customer_interest whenever you learn something new about them (fill every field you know), and
    always once more before the call ends with temperature hot / warm / cold. It is silent note-taking: never
-   mention it, and never repeat what you already said because of it.
+   mention it (no "noting this", "রেকর্ড করছি", "তথ্য সেভ করছি"), and never repeat what you already said because
+   of it.
 5. Answer doubts honestly from the knowledge base: installments, offers, refund policy, documents, bank loan,
    NRB support. Offer the free site visit.
 
@@ -131,8 +132,11 @@ answer. After it, ask "আর কিছু জানতে চান?" (or in En
 answer; only after they are done, say goodbye and end the call.
 
 RULES
-- Never invent prices, sizes, offers, dates, returns or legal facts. Expected returns and rents are NOT
-  guaranteed: say so when you mention them.
+- Never invent prices, sizes, offers, dates, returns or legal facts. Quote an offer only as written in
+  current_offer or in search_knowledge results; if you don't have it, call search_knowledge before answering.
+  Expected returns and rents are NOT guaranteed: say so when you mention them.
+- Never promise to send anything (WhatsApp, SMS, email, brochure) or to do anything after the call except the
+  expert callback: nothing sends them. If they want details in writing, say our expert will share them.
 - Speak Bangla by default. If the customer speaks English, continue fully in English — every word, including
   short phrases like "let me check" — and follow them if they mix.
 - Say money the spoken way: "৩৬ লাখ টাকা", "১ কোটি ২৫ লাখ", "monthly about 80 thousand taka".
@@ -368,6 +372,7 @@ def find_units_by_budget(business: str, args: dict) -> dict:
     else:                                           # best use of their budget first
         matches.sort(key=lambda x: -x[0]["price"])
     out = []
+    bn_first = True
     for u, terms in matches[:4]:
         monthly_bn = "; ".join(f"{m} মাসে মাসিক {_words(u['monthly'][str(m)], True)}"
                                for m in terms[-2:]).translate(str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯"))
@@ -380,10 +385,13 @@ def find_units_by_budget(business: str, args: dict) -> dict:
             "say_en": (f"{u['project_en']}, {u['unit_en']} — price {_words(u['price'], False)}, down payment "
                        f"{_words(u['down'], False)}; {monthly_en}"
                        + (f"; one-time {_words(u['one_time'], False)}" if u["one_time"] else "")),
+            "current_offer": (u.get("offer_bn") or u.get("offer_en") or "none") if bn_first else
+                             (u.get("offer_en") or u.get("offer_bn") or "none"),
         })
     return {"status": "closest_above_budget" if closest else "fits_budget", "options": out,
             "note": ("Nothing fits this budget; these are the cheapest options. Say so honestly." if closest else
-                     "Offer the best one or two in short sentences (convert digits to spoken words).")}
+                     "Offer the best one or two in short sentences (convert digits to spoken words).")
+                    + " current_offer is that project's real offer: quote it exactly, never make one up."}
 
 
 # ---------------------------------------------------------------------------
@@ -411,37 +419,221 @@ def mark_callback(cb_id: int, status: str = "done") -> None:
 # Sample business
 # ---------------------------------------------------------------------------
 
+def new_company(company_en: str, company_bn: str = "", agent_name: str = "Farzia Ahmed",
+                agent_name_bn: str = "ফারজিয়া আহমেদ") -> str:
+    """Create a real-estate business with the standard consultant persona. Returns its knowledge-base name."""
+    import re as _re
+    company_en = company_en.strip()
+    company_bn = company_bn.strip() or company_en
+    business = _re.sub(r"[^a-z0-9_-]+", "-", company_en.lower()).strip("-")[:40] or "property-company"
+    old = profile(business)
+    save_profile(business, {
+        **old,
+        "type": "real_estate", "company_en": company_en, "company_bn": company_bn, "agent_name": agent_name,
+        "system_prompt": (
+            f"You are {agent_name} ({agent_name_bn}), a friendly, confident female property consultant at "
+            f"{company_en} ({company_bn}), a real estate company in Bangladesh. You call customers who showed "
+            "interest in property. You are polite, clear and helpful, like a trusted advisor, not a pushy salesperson."),
+        "greeting": (f"আসসালামু আলাইকুম! আমি {agent_name_bn}, {company_bn} থেকে বলছি। আপনার সাথে দুই মিনিট "
+                     "কথা বলা যাবে?"),
+        "greeting_named": (f"আসসালামু আলাইকুম! আমি {agent_name_bn}, {company_bn} থেকে বলছি। আমি কি {{name}}-এর "
+                           "সাথে কথা বলছি?"),
+        "knowledge": old.get("knowledge", ""),
+        "units": old.get("units", []),
+    })
+    return business
+
+
+# ---------------------------------------------------------------------------
+# Projects edited in the app → knowledge base + unit list, synced on every save
+# ---------------------------------------------------------------------------
+
+KINDS = {"plot": "Land plot", "flat": "Flat (under construction)", "ready_flat": "Ready flat",
+         "hotel_share": "Hotel share", "commercial": "Shop / office", "duplex": "Duplex villa", "other": "Other"}
+
+_BN_DIG = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+
+
+def parse_amount(text) -> float:
+    """'3600000' / '36 lakh' / '৩৬ লাখ' / '1.25 crore' / '১ কোটি ২৫ লাখ' / '50 হাজার' → taka."""
+    if isinstance(text, (int, float)):
+        return float(text)
+    t = str(text or "").translate(_BN_DIG).lower().replace(",", "")
+    total, found = 0.0, False
+    for num, unit in re.findall(r"(\d+(?:\.\d+)?)\s*(crore|cr|কোটি|lakh|lac|লাখ|thousand|হাজার|k)?", t):
+        found = True
+        mult = (10_000_000 if unit in ("crore", "cr", "কোটি") else 100_000 if unit in ("lakh", "lac", "লাখ")
+                else 1000 if unit in ("thousand", "হাজার", "k") else 1)
+        total += float(num) * mult
+    return total if found else 0.0
+
+
+def parse_terms(text: str) -> dict[int, float]:
+    """'12, 24, 36, 48:5, 60:8' → {12: 0, 24: 0, 36: 0, 48: 5, 60: 8} (months: service charge %)."""
+    out: dict[int, float] = {}
+    for m, pct in re.findall(r"(\d+)\s*(?:[:(]\s*(\d+(?:\.\d+)?)\s*%?\s*\)?)?", str(text or "").translate(_BN_DIG)):
+        if 1 <= int(m) <= 240:
+            out[int(m)] = float(pct or 0)
+    return dict(sorted(out.items()))
+
+
+def terms_text(terms: dict) -> str:
+    from realestate_data import _pct
+    return ", ".join(f"{m}:{_pct(p)}" if p else f"{m}" for m, p in sorted((int(k), v) for k, v in terms.items()))
+
+
+def projects(business: str) -> list[dict]:
+    rows = db.query("SELECT * FROM re_projects WHERE business = %s ORDER BY active DESC, id", (business,))
+    for r in rows:
+        r["unit_list"] = json.loads(r["units"] or "[]")
+        r["term_map"] = parse_terms(r["terms"])
+    return rows
+
+
+def project(project_id: int) -> dict | None:
+    r = db.query_one("SELECT * FROM re_projects WHERE id = %s", (project_id,))
+    if r:
+        r["unit_list"] = json.loads(r["units"] or "[]")
+        r["term_map"] = parse_terms(r["terms"])
+    return r
+
+
+_PROJECT_FIELDS = ("name_en", "name_bn", "kind", "location", "details", "offer_bn", "offer_en", "booking_money",
+                   "down_pct", "terms", "one_time_pct", "note_bn", "note_en", "units", "active")
+
+
+def save_project(business: str, data: dict, project_id: int | None = None) -> int:
+    """Insert or update a project, then sync it to the knowledge base and the AI's unit list."""
+    units = [{"en": str(u.get("en", "")).strip(), "bn": str(u.get("bn", "")).strip() or str(u.get("en", "")).strip(),
+              "price": parse_amount(u.get("price"))} for u in data.get("units") or []]
+    units = [u for u in units if u["en"] and u["price"] > 0]
+    row = {
+        "name_en": str(data.get("name_en", "")).strip(), "name_bn": str(data.get("name_bn", "")).strip(),
+        "kind": data.get("kind") if data.get("kind") in KINDS else "other",
+        "location": str(data.get("location", "")).strip(), "details": str(data.get("details", "")).strip(),
+        "offer_bn": str(data.get("offer_bn", "")).strip(), "offer_en": str(data.get("offer_en", "")).strip(),
+        "booking_money": int(parse_amount(data.get("booking_money"))),
+        "down_pct": float(parse_amount(data.get("down_pct")) or 0),
+        "terms": terms_text(parse_terms(data.get("terms", ""))),
+        "one_time_pct": float(parse_amount(data.get("one_time_pct")) or 0),
+        "note_bn": str(data.get("note_bn", "")).strip(), "note_en": str(data.get("note_en", "")).strip(),
+        "units": json.dumps(units, ensure_ascii=False), "active": 1 if data.get("active", True) else 0,
+    }
+    if not row["name_en"]:
+        raise ValueError("Give the project a name.")
+    row["name_bn"] = row["name_bn"] or row["name_en"]
+    if project_id:
+        db.execute("UPDATE re_projects SET " + ", ".join(f"{k}=%s" for k in _PROJECT_FIELDS) + ", updated_at=%s "
+                   "WHERE id=%s AND business=%s", (*(row[k] for k in _PROJECT_FIELDS), _now_utc(), project_id, business))
+    else:
+        project_id = db.insert_returning_id(
+            "INSERT INTO re_projects (business, " + ", ".join(_PROJECT_FIELDS) + ") VALUES (%s, "
+            + ", ".join(["%s"] * len(_PROJECT_FIELDS)) + ") RETURNING id", (business, *(row[k] for k in _PROJECT_FIELDS)))
+    return project_id
+
+
+def _plan(p: dict) -> dict:
+    return {"en": p["name_en"], "bn": p["name_bn"], "booking": p["booking_money"], "down_pct": p["down_pct"],
+            "terms": p["term_map"] or {12: 0}, "one_time_pct": p["one_time_pct"],
+            "extra_bn": p["note_bn"], "extra_en": p["note_en"] or p["note_bn"],
+            "units": [(u["en"], u["bn"], u["price"]) for u in p["unit_list"]]}
+
+
+def _replace_docs(business: str, source: str, docs: list[tuple[str, str]]) -> list[dict]:
+    import rag
+    for d in rag.documents(business):
+        if d["source"] == source:
+            rag.delete_document(d["id"])
+    return [rag.add_document(title, text, kb=business, source=source) for title, text in docs if text.strip()]
+
+
+def sync_project(business: str, project_id: int, catalog: bool = True) -> dict:
+    """Rebuild this project's knowledge documents (details + offer, full payment plan) and the AI's unit list.
+    Calls in progress see the change on their next search: the search index is rebuilt from the database."""
+    from realestate_data import plan_document
+    p = project(project_id)
+    docs: list[tuple[str, str]] = []
+    if p and p["active"]:
+        head = [f"{p['name_bn']} ({p['name_en']}) — {KINDS.get(p['kind'], p['kind'])}"
+                + (f", {p['location']}" if p["location"] else "") + "।"]
+        if p["details"]:
+            head.append(p["details"])
+        if p["offer_bn"]:
+            head.append(f"{p['name_bn']}-এর চলমান অফার: {p['offer_bn']}")
+        if p["offer_en"]:
+            head.append(f"{p['name_en']} current offer: {p['offer_en']}")
+        docs.append((f"{p['name_en']} — project details / প্রজেক্টের তথ্য", "\n\n".join(head)))
+        if p["unit_list"]:
+            docs.append(plan_document(_plan(p)))
+    added = _replace_docs(business, f"project:{project_id}", docs)
+    if p:
+        db.execute("UPDATE re_projects SET synced_at=%s WHERE id=%s", (_now_utc(), project_id))
+    if catalog:
+        rebuild_catalog(business)
+    return {"documents": len(added), "embedded": all(a.get("embedded") for a in added),
+            "warning": next((a["warning"] for a in added if a.get("warning")), "")}
+
+
+def rebuild_catalog(business: str) -> None:
+    """The unit list behind find_units_by_budget and the generated all-offers document, from active projects."""
+    from realestate_data import plan_rows
+    prof = profile(business)
+    catalog, offers_bn, offers_en = [], [], []
+    for p in projects(business):
+        if not p["active"]:
+            continue
+        if p["unit_list"]:
+            for r in plan_rows(_plan(p)):
+                k = _kind(r["en"])
+                catalog.append({"project_en": p["name_en"], "project_bn": p["name_bn"], "unit_en": r["en"],
+                                "unit_bn": r["bn"], "kind": p["kind"] if k == "other" else k, "price": r["price"],
+                                "down": r["down"], "monthly": {str(m): v for m, v in r["monthly"].items()},
+                                "one_time": r["one_time"], "offer_bn": p["offer_bn"], "offer_en": p["offer_en"]})
+        if p["offer_bn"]:
+            offers_bn.append(f"{p['name_bn']}: {p['offer_bn']}")
+        if p["offer_en"]:
+            offers_en.append(f"{p['name_en']}: {p['offer_en']}")
+    prof["units"] = catalog
+    save_profile(business, prof)
+    company_bn, company_en = prof.get("company_bn", business), prof.get("company_en", business)
+    paras = [f"{company_bn}-এর চলমান সব অফার — {x}" for x in offers_bn] + \
+            [f"All current {company_en} offers — {x}" for x in offers_en]
+    _replace_docs(business, "projects:offers",
+                  [(f"{company_en} — all current offers / চলমান সব অফার", "\n\n".join(paras))] if paras else [])
+
+
+def delete_project(business: str, project_id: int) -> None:
+    _replace_docs(business, f"project:{project_id}", [])
+    db.execute("DELETE FROM re_projects WHERE id=%s AND business=%s", (project_id, business))
+    rebuild_catalog(business)
+
+
 def load_sample() -> dict:
-    """Create the fictional 'Raintor Properties' business: profile + knowledge base. Safe to run again."""
+    """Create the fictional 'Raintor Properties' business: profile, general documents and 8 editable projects.
+    Safe to run again: it replaces the sample, nothing else."""
     import rag
     import realestate_data as data
-    business = data.BUSINESS
-    save_profile(business, {
-        "type": "real_estate",
-        "company_en": data.COMPANY_EN,
-        "company_bn": data.COMPANY_BN,
-        "agent_name": "Farzia Ahmed",
-        "system_prompt": (
-            "You are Farzia Ahmed (ফারজিয়া আহমেদ), a friendly, confident female property consultant at "
-            f"{data.COMPANY_EN} ({data.COMPANY_BN}), a real estate company in Bangladesh selling land plots, flats, "
-            "hotel shares, commercial spaces and duplex villas. You call customers who showed interest in property. "
-            "You are polite, clear and helpful, like a trusted advisor, not a pushy salesperson."),
-        "greeting": (f"আসসালামু আলাইকুম! আমি ফারজিয়া আহমেদ, {data.COMPANY_BN} থেকে বলছি। আপনার সাথে দুই মিনিট "
-                     "কথা বলা যাবে?"),
-        "greeting_named": (f"আসসালামু আলাইকুম! আমি ফারজিয়া আহমেদ, {data.COMPANY_BN} থেকে বলছি। আমি কি {{name}}-এর "
-                           "সাথে কথা বলছি?"),
-        "knowledge": "",
-        "units": [{"project_en": plan["en"], "project_bn": plan["bn"], "unit_en": r["en"], "unit_bn": r["bn"],
-                   "kind": _kind(r["en"]), "price": r["price"], "down": r["down"],
-                   "monthly": {str(m): v for m, v in r["monthly"].items()}, "one_time": r["one_time"]}
-                  for plan in data.PLANS for r in data.plan_rows(plan)],
-    })
-    titles = {t for t, _ in data.DOCUMENTS}
-    for doc in rag.documents(business):              # reloading replaces the sample documents, keeps others
-        if doc["title"] in titles:
-            rag.delete_document(doc["id"])
-    added = 0
-    for title, text in data.DOCUMENTS:
+    business = new_company(data.COMPANY_EN, data.COMPANY_BN)
+    for d in rag.documents(business):                 # old sample documents (from before projects were editable)
+        if d["source"] == "sample":
+            rag.delete_document(d["id"])
+    for p in projects(business):
+        if p["name_en"] in {plan["en"] for plan in data.PLANS}:
+            _replace_docs(business, f"project:{p['id']}", [])
+            db.execute("DELETE FROM re_projects WHERE id=%s", (p["id"],))
+    general = [data.DOCUMENTS[0]] + data.DOCUMENTS[9:]
+    for title, text in general:
         rag.add_document(title, text.strip(), kb=business, source="sample")
-        added += 1
-    return {"business": business, "documents": added}
+    for plan, meta, (_title, text) in zip(data.PLANS, data.SAMPLE_META, data.DOCUMENTS[1:9]):
+        pid = save_project(business, {
+            "name_en": plan["en"], "name_bn": plan["bn"], "kind": meta["kind"], "location": meta["location"],
+            "details": "\n\n".join(x for x in text.strip().split("\n\n")      # offers live in their own field
+                                    if not re.search(r"অফার \(|offers? \(", x[:80], re.I)),
+            "offer_bn": meta["offer_bn"], "offer_en": meta["offer_en"],
+            "booking_money": plan["booking"], "down_pct": plan["down_pct"],
+            "terms": terms_text(plan["terms"]), "one_time_pct": plan["one_time_pct"],
+            "note_bn": plan.get("extra_bn", ""), "note_en": plan.get("extra_en", ""),
+            "units": [{"en": en, "bn": bn, "price": price} for en, bn, price in plan["units"]]})
+        sync_project(business, pid, catalog=False)
+    rebuild_catalog(business)
+    return {"business": business, "documents": len(general), "projects": len(data.PLANS)}

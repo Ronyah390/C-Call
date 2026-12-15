@@ -211,3 +211,27 @@ CREATE TABLE IF NOT EXISTS re_callbacks (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS re_callbacks_status_idx ON re_callbacks (business, status);
+
+CREATE TABLE IF NOT EXISTS re_projects (
+    id SERIAL PRIMARY KEY,
+    business TEXT NOT NULL DEFAULT 'default',
+    name_en TEXT NOT NULL DEFAULT '',
+    name_bn TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'flat',
+    location TEXT NOT NULL DEFAULT '',
+    details TEXT NOT NULL DEFAULT '',
+    offer_bn TEXT NOT NULL DEFAULT '',
+    offer_en TEXT NOT NULL DEFAULT '',
+    booking_money INTEGER NOT NULL DEFAULT 0,
+    down_pct REAL NOT NULL DEFAULT 0,
+    terms TEXT NOT NULL DEFAULT '',
+    one_time_pct REAL NOT NULL DEFAULT 0,
+    note_bn TEXT NOT NULL DEFAULT '',
+    note_en TEXT NOT NULL DEFAULT '',
+    units TEXT NOT NULL DEFAULT '[]',
+    active INTEGER NOT NULL DEFAULT 1,
+    synced_at TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS re_projects_business_idx ON re_projects (business);

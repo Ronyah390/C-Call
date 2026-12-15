@@ -218,3 +218,28 @@ CREATE TABLE IF NOT EXISTS re_callbacks (
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_re_callbacks_status ON re_callbacks (business, status);
+
+-- Real estate projects edited in the app; each save rebuilds that project's knowledge documents and unit list
+CREATE TABLE IF NOT EXISTS re_projects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    business TEXT NOT NULL DEFAULT 'default',
+    name_en TEXT NOT NULL DEFAULT '',
+    name_bn TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'flat',
+    location TEXT NOT NULL DEFAULT '',
+    details TEXT NOT NULL DEFAULT '',
+    offer_bn TEXT NOT NULL DEFAULT '',
+    offer_en TEXT NOT NULL DEFAULT '',
+    booking_money INTEGER NOT NULL DEFAULT 0,
+    down_pct REAL NOT NULL DEFAULT 0,
+    terms TEXT NOT NULL DEFAULT '',
+    one_time_pct REAL NOT NULL DEFAULT 0,
+    note_bn TEXT NOT NULL DEFAULT '',
+    note_en TEXT NOT NULL DEFAULT '',
+    units TEXT NOT NULL DEFAULT '[]',
+    active INTEGER NOT NULL DEFAULT 1,
+    synced_at TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_re_projects_business ON re_projects (business);

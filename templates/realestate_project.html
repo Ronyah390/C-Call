@@ -1,0 +1,242 @@
+{% extends "base.html" %}
+{% block title %}{{ project.name_en if project else "New project" }} — Real Estate — C-Call IVR{% endblock %}
+{% block content %}
+{% set p = project or {} %}
+<style>
+  .pe{max-width:1080px;}
+  .pe-back{color:var(--text2);font-size:13px;text-decoration:none;display:inline-flex;gap:6px;align-items:center;}
+  .pe-back:hover{color:var(--text);}
+  .pe h1{font-family:var(--fh);font-size:clamp(26px,3vw,34px);font-weight:800;letter-spacing:-.02em;margin:8px 0 4px;}
+  .pe-lede{color:var(--text2);font-size:14px;line-height:1.6;max-width:66ch;margin-bottom:1.6rem;}
+  .pe-grid{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:1.6rem;align-items:start;}
+  @media (max-width:1050px){.pe-grid{grid-template-columns:1fr;}}
+  fieldset{border:0;padding:0;margin:0 0 1.8rem;}
+  legend{font-family:var(--fh);font-size:17px;font-weight:700;margin-bottom:4px;padding:0;}
+  .hint{color:var(--text2);font-size:12.5px;line-height:1.55;margin:0 0 12px;max-width:70ch;}
+  .row{display:grid;gap:12px;grid-template-columns:1fr 1fr;margin-bottom:12px;}
+  .row.three{grid-template-columns:1fr 1fr 1fr;}
+  @media (max-width:700px){.row,.row.three{grid-template-columns:1fr;}}
+  label.f{display:block;font-size:12.5px;font-weight:600;color:var(--text2);margin-bottom:5px;}
+  .pe .form-input,.pe .form-select,.pe textarea{width:100%;}
+  .pe textarea{font-family:var(--fb);line-height:1.55;resize:vertical;}
+  textarea.big{min-height:220px;}
+  textarea.mid{min-height:70px;}
+  .units{border:1px solid var(--border);border-radius:12px;overflow:hidden;}
+  .unit{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1.3fr) 170px 38px;gap:8px;padding:8px 10px;
+    border-top:1px solid var(--border);align-items:center;background:var(--surface);}
+  .unit:first-child{border-top:0;}
+  .unit.head{background:var(--bg2);font-size:12px;font-weight:600;color:var(--text3);padding:8px 10px;}
+  @media (max-width:700px){.unit{grid-template-columns:1fr;}.unit.head{display:none;}}
+  .x{background:none;border:0;color:var(--text3);cursor:pointer;font-size:18px;border-radius:6px;height:34px;}
+  .x:hover{color:var(--red);background:var(--bg2);}
+  .add{margin-top:8px;background:none;border:1px dashed var(--border2);color:var(--teal);border-radius:8px;
+    padding:8px 12px;font:600 13px var(--fb);cursor:pointer;}
+  .add:hover{border-color:var(--teal3);}
+  .x:focus-visible,.add:focus-visible{outline:2px solid var(--teal);outline-offset:2px;}
+
+  /* What the AI will say: recalculated as you type, with the same rules the server uses */
+  .preview{position:sticky;top:1rem;background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:18px;}
+  .preview h2{font-family:var(--fh);font-size:16px;font-weight:700;margin-bottom:2px;}
+  .preview .hint{margin-bottom:14px;}
+  .pv-unit{border-top:1px solid var(--border);padding:12px 0;}
+  .pv-unit:first-of-type{border-top:0;padding-top:0;}
+  .pv-name{font-weight:600;font-size:14px;}
+  .pv-line{display:flex;justify-content:space-between;gap:10px;font-size:13px;color:var(--text2);margin-top:4px;
+    font-variant-numeric:tabular-nums;}
+  .pv-line b{color:var(--text);font-weight:600;}
+  .pv-empty{color:var(--text3);font-size:13px;}
+  .actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding-top:1.2rem;border-top:1px solid var(--border2);}
+  .actions .btn-primary{padding-left:22px;padding-right:22px;}
+  .check{display:flex;gap:8px;align-items:center;font-size:13.5px;margin-right:auto;}
+  .danger{background:none;border:1px solid rgba(255,77,106,.45);color:var(--red);border-radius:8px;padding:8px 14px;
+    font:600 13px var(--fb);cursor:pointer;}
+</style>
+
+<div class="pe">
+  <a class="pe-back" href="{{ url_for('realestate_page', kb=business, tab='projects') }}"><i class="ti ti-arrow-left"></i> {{ profile.company_en or business }} projects</a>
+  <h1>{{ p.name_en if project else "Add a project" }}</h1>
+  <p class="pe-lede">Write it the way a good salesperson would explain it. When you save, the AI's knowledge and its
+    price list are rebuilt from this page, and calls use them from their next question.</p>
+
+  <form method="post" action="{{ url_for('realestate_project_save', kb=business) }}" id="pf">
+    {% if project %}<input type="hidden" name="project_id" value="{{ project.id }}">{% endif %}
+    <div class="pe-grid">
+      <div>
+        <fieldset>
+          <legend>The project</legend>
+          <div class="row">
+            <div><label class="f" for="name_en">Name in English</label>
+              <input class="form-input" id="name_en" name="name_en" required value="{{ p.name_en or '' }}" placeholder="Green Valley, Purbachal"></div>
+            <div><label class="f" for="name_bn">Name in Bangla</label>
+              <input class="form-input" id="name_bn" name="name_bn" value="{{ p.name_bn or '' }}" placeholder="গ্রিন ভ্যালি, পূর্বাচল"></div>
+          </div>
+          <div class="row">
+            <div><label class="f" for="kind">What it sells</label>
+              <select class="form-select" id="kind" name="kind">
+                {% for k, label in kinds.items() %}<option value="{{ k }}" {% if (p.kind or 'flat') == k %}selected{% endif %}>{{ label }}</option>{% endfor %}
+              </select></div>
+            <div><label class="f" for="location">Location</label>
+              <input class="form-input" id="location" name="location" value="{{ p.location or '' }}" placeholder="Sector 4, Purbachal, Dhaka"></div>
+          </div>
+          <label class="f" for="details">Details the AI can explain</label>
+          <p class="hint">Facilities, benefits, size, road width, handover date, approvals, nearby schools and hospitals.
+            Bangla, English or both. Leave a blank line between topics: each paragraph is searched on its own, so keep
+            paragraphs short and start them with the project name.</p>
+          <textarea class="form-input big" id="details" name="details">{{ p.details or '' }}</textarea>
+        </fieldset>
+
+        <fieldset>
+          <legend>Units and prices</legend>
+          <p class="hint">One line per size or type the customer can buy. Write prices in taka, or as "36 lakh",
+            "1.25 crore", "৩৬ লাখ".</p>
+          <div class="units" id="units">
+            <div class="unit head"><span>Unit in English</span><span>Unit in Bangla</span><span>Total price</span><span></span></div>
+            {% for u in (p.unit_list if project else [{}]) %}
+            <div class="unit">
+              <input class="form-input" name="unit_en" value="{{ u.en or '' }}" placeholder="3 katha plot" aria-label="Unit in English">
+              <input class="form-input" name="unit_bn" value="{{ u.bn or '' }}" placeholder="৩ কাঠা প্লট" aria-label="Unit in Bangla">
+              <input class="form-input" name="unit_price" value="{{ '%d'|format(u.price) if u.price else '' }}" placeholder="36 lakh" aria-label="Total price" inputmode="decimal">
+              <button type="button" class="x" aria-label="Remove this unit" title="Remove"><i class="ti ti-x"></i></button>
+            </div>
+            {% endfor %}
+          </div>
+          <button type="button" class="add" id="addUnit"><i class="ti ti-plus"></i> Add a unit</button>
+        </fieldset>
+
+        <fieldset>
+          <legend>Payment and installments</legend>
+          <div class="row three">
+            <div><label class="f" for="booking_money">Booking money</label>
+              <input class="form-input" id="booking_money" name="booking_money" value="{{ '%d'|format(p.booking_money) if p.booking_money else '' }}" placeholder="2 lakh"></div>
+            <div><label class="f" for="down_pct">Down payment, % of price</label>
+              <input class="form-input" id="down_pct" name="down_pct" value="{{ p.down_pct|round(2)|string|replace('.0', '') if p.down_pct else '' }}" placeholder="20" inputmode="decimal"></div>
+            <div><label class="f" for="one_time_pct">One-time payment discount, %</label>
+              <input class="form-input" id="one_time_pct" name="one_time_pct" value="{{ p.one_time_pct|round(2)|string|replace('.0', '') if p.one_time_pct else '' }}" placeholder="8" inputmode="decimal"></div>
+          </div>
+          <label class="f" for="terms">Installment terms, in months</label>
+          <p class="hint">Separate with commas. Add a service charge after a colon: <b>12, 24, 36, 48:5, 60:8</b> means
+            interest-free up to 36 months, 5% extra on 48 months and 8% on 60. The down payment is the higher of the
+            booking money and the down payment %.</p>
+          <input class="form-input" id="terms" name="terms" value="{{ p.terms or '' }}" placeholder="12, 24, 36, 48:5, 60:8">
+          <div class="row" style="margin-top:12px">
+            <div><label class="f" for="note_bn">Payment note in Bangla</label>
+              <textarea class="form-input mid" id="note_bn" name="note_bn" placeholder="কিস্তি প্রতি মাসের ১০ তারিখের মধ্যে…">{{ p.note_bn or '' }}</textarea></div>
+            <div><label class="f" for="note_en">Payment note in English</label>
+              <textarea class="form-input mid" id="note_en" name="note_en" placeholder="Installments are due by the 10th of each month…">{{ p.note_en or '' }}</textarea></div>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>Current offer</legend>
+          <p class="hint">The AI mentions it when it explains the project. Leave empty if there's none.</p>
+          <div class="row">
+            <div><label class="f" for="offer_bn">Offer in Bangla</label>
+              <textarea class="form-input mid" id="offer_bn" name="offer_bn">{{ p.offer_bn or '' }}</textarea></div>
+            <div><label class="f" for="offer_en">Offer in English</label>
+              <textarea class="form-input mid" id="offer_en" name="offer_en">{{ p.offer_en or '' }}</textarea></div>
+          </div>
+        </fieldset>
+
+        <div class="actions">
+          <label class="check"><input type="checkbox" name="active" value="1" {% if not project or p.active %}checked{% endif %}>
+            The AI offers this project</label>
+          <a class="re-btn" href="{{ url_for('realestate_page', kb=business, tab='projects') }}">Cancel</a>
+          <button class="btn-primary"><i class="ti ti-device-floppy"></i> Save and update the AI</button>
+        </div>
+      </div>
+
+      <aside class="preview" aria-live="polite">
+        <h2>What the AI will quote</h2>
+        <p class="hint">Worked out as you type, the same way the AI's price list is.</p>
+        <div id="pv"></div>
+      </aside>
+    </div>
+  </form>
+
+  {% if project %}
+  <form method="post" action="{{ url_for('realestate_project_delete', project_id=project.id, kb=business) }}"
+        onsubmit="return confirm('Delete {{ p.name_en|e }}? The AI stops offering it right away. This cannot be undone.')"
+        style="margin-top:1rem">
+    <button class="danger"><i class="ti ti-trash"></i> Delete project</button>
+  </form>
+  {% endif %}
+</div>
+
+<script>
+(() => {
+  const BN = "০১২৩৪৫৬৭৮৯";
+  const units = document.getElementById("units");
+  // "36 lakh" / "৩৬ লাখ" / "1.25 crore" / "3600000" → taka (mirrors realestate.parse_amount)
+  function amount(text) {
+    let t = String(text || "").replace(/[০-৯]/g, d => BN.indexOf(d)).toLowerCase().replace(/,/g, "");
+    let total = 0, found = false;
+    for (const m of t.matchAll(/(\d+(?:\.\d+)?)\s*(crore|cr|কোটি|lakh|lac|লাখ|thousand|হাজার|k)?/g)) {
+      found = true;
+      const u = m[2] || "";
+      total += parseFloat(m[1]) * (/crore|cr|কোটি/.test(u) ? 1e7 : /lakh|lac|লাখ/.test(u) ? 1e5 : /thousand|হাজার|^k$/.test(u) ? 1e3 : 1);
+    }
+    return found ? total : 0;
+  }
+  function terms(text) {
+    const out = [];
+    for (const m of String(text || "").replace(/[০-৯]/g, d => BN.indexOf(d)).matchAll(/(\d+)\s*(?:[:(]\s*(\d+(?:\.\d+)?)\s*%?\s*\)?)?/g))
+      if (+m[1] >= 1 && +m[1] <= 240) out.push([+m[1], parseFloat(m[2] || 0)]);
+    return out.sort((a, b) => a[0] - b[0]);
+  }
+  // 1,22,50,000 → "Tk 1 crore 22 lakh 50 thousand" (mirrors realestate_data._words)
+  function words(n) {
+    n = Math.round(n);
+    let crore = Math.floor(n / 1e7), rest = n % 1e7, lakh = Math.floor(rest / 1e5);
+    let th = Math.round((rest % 1e5) / 1000);
+    if (th === 100) { lakh += 1; th = 0; }
+    const parts = [];
+    if (crore) parts.push(crore + " crore");
+    if (lakh) parts.push(lakh + " lakh");
+    if (th) parts.push(th + " thousand");
+    return "Tk " + (parts.join(" ") || "0");
+  }
+  const val = id => document.getElementById(id).value;
+  const esc = s => s.replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+
+  function render() {
+    const booking = amount(val("booking_money")), downPct = amount(val("down_pct")), off = amount(val("one_time_pct"));
+    const ts = terms(val("terms"));
+    const rows = [...units.querySelectorAll(".unit:not(.head)")].map(r => ({
+      name: r.querySelector('[name="unit_en"]').value.trim(), price: amount(r.querySelector('[name="unit_price"]').value)
+    })).filter(u => u.name && u.price > 0);
+    const pv = document.getElementById("pv");
+    if (!rows.length) { pv.innerHTML = '<p class="pv-empty">Add a unit with a price to see its payment plan.</p>'; return; }
+    pv.innerHTML = rows.map(u => {
+      const down = Math.max(booking, u.price * downPct / 100), rest = u.price - down;
+      const lines = [`<div class="pv-line"><span>Price</span><b>${words(u.price)}</b></div>`,
+                     `<div class="pv-line"><span>Down payment</span><b>${words(down)}</b></div>`];
+      (ts.length ? ts : [[12, 0]]).forEach(([m, pct]) => {
+        const monthly = Math.round(rest * (1 + pct / 100) / m / 100) * 100;
+        lines.push(`<div class="pv-line"><span>${m} months${pct ? ` (+${pct}%)` : ""}</span><b>${words(monthly)} a month</b></div>`);
+      });
+      if (off) lines.push(`<div class="pv-line"><span>One-time, ${off}% off</span><b>${words(u.price * (1 - off / 100))}</b></div>`);
+      return `<div class="pv-unit"><div class="pv-name">${esc(u.name)}</div>${lines.join("")}</div>`;
+    }).join("");
+  }
+
+  document.getElementById("addUnit").addEventListener("click", () => {
+    const rows = units.querySelectorAll(".unit:not(.head)");
+    const row = rows[rows.length - 1].cloneNode(true);
+    row.querySelectorAll("input").forEach(i => i.value = "");
+    units.appendChild(row);
+    row.querySelector("input").focus();
+    render();
+  });
+  units.addEventListener("click", e => {
+    const x = e.target.closest(".x");
+    if (!x) return;
+    const rows = units.querySelectorAll(".unit:not(.head)");
+    if (rows.length > 1) x.closest(".unit").remove();
+    else x.closest(".unit").querySelectorAll("input").forEach(i => i.value = "");
+    render();
+  });
+  document.getElementById("pf").addEventListener("input", render);
+  render();
+})();
+</script>
+{% endblock %}

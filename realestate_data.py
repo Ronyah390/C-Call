@@ -361,17 +361,22 @@ def plan_rows(plan: dict) -> list[dict]:
     return rows
 
 
-def plan_documents() -> list[tuple[str, str]]:
-    docs = []
-    for plan in PLANS:
+def _pct(x) -> str:
+    x = float(x or 0)
+    return str(int(x)) if x == int(x) else f"{x:g}"
+
+
+def plan_document(plan: dict) -> tuple[str, str]:
+    """One project's full payment plan in Bangla and English: every unit, every installment term."""
+    if True:
         paras = []
         for r in plan_rows(plan):
             terms_bn = "; ".join(
-                f"{m} মাসে মাসিক {_words(v, True)}" + (f" ({plan['terms'][m]}% সার্ভিস চার্জসহ)" if plan['terms'][m] else "")
+                f"{m} মাসে মাসিক {_words(v, True)}" + (f" ({_pct(plan['terms'][m])}% সার্ভিস চার্জসহ)" if plan['terms'][m] else "")
                 for m, v in r["monthly"].items()).translate(_BN)
             down_bn = (f"বুকিং মানি {_words(plan['booking'], True)}, ডাউন পেমেন্ট (বুকিংসহ) {_words(r['down'], True)}"
                        if plan["down_pct"] else f"বুকিং মানি {_words(plan['booking'], True)}")
-            one_bn = (f" এককালীন পরিশোধে {plan['one_time_pct']}% ছাড়ে {_words(r['one_time'], True)}।".translate(_BN)
+            one_bn = (f" এককালীন পরিশোধে {_pct(plan['one_time_pct'])}% ছাড়ে {_words(r['one_time'], True)}।".translate(_BN)
                       if r["one_time"] else "")
             charged = [m for m, pct in plan["terms"].items() if pct]
             total_bn = (" কিস্তিতে মোট পরিশোধ: " + "; ".join(
@@ -382,11 +387,11 @@ def plan_documents() -> list[tuple[str, str]]:
             paras.append(f"{plan['bn']} — {r['bn']} (মোট দাম {_words(r['price'], True)}):{total_bn}{one_bn}")
         for r in plan_rows(plan):
             terms_en = "; ".join(
-                f"{m} months: {_words(v, False)} a month" + (f" (incl. {plan['terms'][m]}% service charge)" if plan['terms'][m] else "")
+                f"{m} months: {_words(v, False)} a month" + (f" (incl. {_pct(plan['terms'][m])}% service charge)" if plan['terms'][m] else "")
                 for m, v in r["monthly"].items())
             down_en = (f"booking money {_words(plan['booking'], False)}, down payment incl. booking {_words(r['down'], False)}"
                        if plan["down_pct"] else f"booking money {_words(plan['booking'], False)}")
-            one_en = (f" One-time payment with {plan['one_time_pct']}% off: {_words(r['one_time'], False)}."
+            one_en = (f" One-time payment with {_pct(plan['one_time_pct'])}% off: {_words(r['one_time'], False)}."
                       if r["one_time"] else "")
             charged = [m for m, pct in plan["terms"].items() if pct]
             total_en = (" Total paid on installments: " + "; ".join(
@@ -398,8 +403,39 @@ def plan_documents() -> list[tuple[str, str]]:
         if plan.get("extra_bn"):
             paras.append(f"{plan['bn']} পেমেন্ট নোট: {plan['extra_bn']}")
             paras.append(f"{plan['en']} payment note: {plan['extra_en']}")
-        docs.append((f"{plan['en']} — full payment plan / পেমেন্ট ও কিস্তির হিসাব", "\n\n".join(paras)))
-    return docs
+        return f"{plan['en']} — full payment plan / পেমেন্ট ও কিস্তির হিসাব", "\n\n".join(paras)
 
 
-DOCUMENTS += plan_documents()
+def plan_documents() -> list[tuple[str, str]]:
+    return [plan_document(plan) for plan in PLANS]
+
+
+# How the sample projects map to the project editor (same order as PLANS and DOCUMENTS[1:9]).
+SAMPLE_META = [
+    {"kind": "plot", "location": "Purbachal 300 Feet Road, Dhaka",
+     "offer_bn": "৩১ ডিসেম্বর ২০২৬ পর্যন্ত এককালীন পরিশোধে ৮% ছাড়; ৫০% ডাউন পেমেন্টে ৫% ছাড়; ১০ কাঠায় রেজিস্ট্রেশনে ১ লাখ টাকা সহায়তা।",
+     "offer_en": "Until 31 Dec 2026: 8% off one-time payment; 5% off with 50% down payment; Tk 1 lakh registration support on 10 katha."},
+    {"kind": "flat", "location": "Bashundhara R/A Block L, Dhaka",
+     "offer_bn": "৩১ ডিসেম্বর ২০২৬ পর্যন্ত বুকিংয়ে কার পার্কিং ফ্রি; এককালীন পরিশোধে আরও ৪% ছাড়।",
+     "offer_en": "Bookings until 31 Dec 2026: free car parking; a further 4% off one-time payment."},
+    {"kind": "flat", "location": "Uttara Sector 15, Dhaka",
+     "offer_bn": "৩১ ডিসেম্বর ২০২৬ পর্যন্ত ফ্রি কিচেন কেবিনেট; এককালীন পরিশোধে ৩% ছাড়।",
+     "offer_en": "Until 31 Dec 2026: free kitchen cabinets; 3% off one-time payment."},
+    {"kind": "ready_flat", "location": "Mohammadpur, Dhaka",
+     "offer_bn": "৩১ ডিসেম্বর ২০২৬ পর্যন্ত বুকিংয়ে ২ লাখ টাকা ছাড়।",
+     "offer_en": "Tk 2 lakh off for bookings until 31 Dec 2026."},
+    {"kind": "hotel_share", "location": "Inani Marine Drive, Cox's Bazar",
+     "offer_bn": "৩১ ডিসেম্বর ২০২৬ পর্যন্ত আর্লি বার্ড ৫% ছাড়, আর প্রথম বছরে ১ রাত অতিরিক্ত ফ্রি থাকা।",
+     "offer_en": "Until 31 Dec 2026: early-bird 5% off, plus 1 extra free night in the first year."},
+    {"kind": "commercial", "location": "Mirpur 10, Dhaka",
+     "offer_bn": "৩১ ডিসেম্বর ২০২৬ পর্যন্ত এককালীন পরিশোধে ৬% ছাড়।",
+     "offer_en": "Until 31 Dec 2026: 6% off one-time payment."},
+    {"kind": "duplex", "location": "Rajendrapur, Gazipur",
+     "offer_bn": "৩১ ডিসেম্বর ২০২৬ পর্যন্ত ফ্রি ল্যান্ডস্কেপিং ও বাগান; এককালীন পরিশোধে ৫% ছাড়।",
+     "offer_en": "Until 31 Dec 2026: free landscaping and garden; 5% off one-time payment."},
+    {"kind": "plot", "location": "Savar, beside the Bangshi river",
+     "offer_bn": "৩১ ডিসেম্বর ২০২৬ পর্যন্ত এককালীন পরিশোধে ১০% ছাড়।",
+     "offer_en": "Until 31 Dec 2026: 10% off one-time payment."},
+]
+# The all-offers summary is generated from the projects (so an edited offer is never stale there).
+DOCUMENTS = [d for d in DOCUMENTS if "all current offers" not in d[0]]

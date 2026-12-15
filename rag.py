@@ -239,10 +239,16 @@ def knowledge_bases() -> list[str]:
 
 
 def _index(kb: str) -> dict:
-    """In-memory index for one knowledge base (rebuilt after any change)."""
+    """In-memory index for one knowledge base (rebuilt after any change).
+
+    The stored passages' count and id range are checked on every search (one small indexed query), so a change saved
+    by another process — the web app editing a project while a call runs elsewhere — is never served stale."""
+    stamp = db.query_one("SELECT count(*) n, coalesce(min(id), 0) lo, coalesce(max(id), 0) hi FROM kb_chunks "
+                         "WHERE kb = ?", (kb,))
+    stamp = (stamp["n"], stamp["lo"], stamp["hi"]) if stamp else None
     with _cache_lock:
         idx = _cache.get(kb)
-        if idx is not None:
+        if idx is not None and idx.get("stamp") == stamp:
             return idx
     rows = db.query(
         "SELECT c.id, c.text, c.embedding, d.title FROM kb_chunks c JOIN kb_documents d ON d.id = c.doc_id "
@@ -263,6 +269,7 @@ def _index(kb: str) -> dict:
         "idf": {t: math.log(1 + (n - f + 0.5) / (f + 0.5)) for t, f in df.items()},
         "vec_rows": vec_rows,
         "matrix": matrix,
+        "stamp": stamp,
     }
     with _cache_lock:
         _cache[kb] = idx
