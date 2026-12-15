@@ -1,0 +1,303 @@
+{% extends "base.html" %}
+{% block title %}Real Estate — C-Call IVR{% endblock %}
+{% block content %}
+{% set interest_label = {"plot": "Land plot", "flat": "Flat", "ready_flat": "Ready flat", "hotel_share": "Hotel share",
+  "commercial": "Shop / office", "duplex": "Duplex villa", "other": "Other", "not_interested": "Not interested"} %}
+{% set reason_label = {"negotiate_price": "Wants to negotiate", "book_now": "Wants to book now",
+  "question": "Has a question", "other": "Other"} %}
+<style>
+  .re-head{display:flex;justify-content:space-between;align-items:flex-end;gap:1.5rem;flex-wrap:wrap;margin-bottom:1.4rem;}
+  .re-head h1{font-family:var(--fh);font-size:clamp(28px,3.4vw,40px);font-weight:800;letter-spacing:-.02em;line-height:1.05;}
+  .re-head p{color:var(--text2);font-size:14px;margin-top:6px;max-width:62ch;line-height:1.6;}
+  .re-sample{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:12px 16px;border-radius:12px;margin-bottom:1.4rem;
+    border:1px solid rgba(245,166,35,.4);background:rgba(245,166,35,.07);font-size:13.5px;color:var(--text);}
+  .re-sample i{color:var(--amber);font-size:18px;}
+  .re-sample form{margin-left:auto;}
+  .re-layout{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:1.4rem;align-items:start;}
+  @media (max-width:1100px){.re-layout{grid-template-columns:1fr;}}
+  .re-tabs{display:flex;gap:4px;border-bottom:1px solid var(--border2);margin-bottom:1.2rem;}
+  .re-tab{background:none;border:0;color:var(--text2);font:600 14px var(--fb);padding:10px 14px;cursor:pointer;
+    border-bottom:2px solid transparent;margin-bottom:-1px;display:flex;gap:7px;align-items:center;}
+  .re-tab:hover{color:var(--text);}
+  .re-tab[aria-selected="true"]{color:var(--text);border-bottom-color:var(--teal);}
+  .re-tab .n{font-size:11.5px;color:var(--text3);font-weight:500;}
+  .re-tab .n.alert{color:#fff;background:var(--red);border-radius:999px;padding:1px 7px;}
+  .re-tab:focus-visible,.re-btn:focus-visible{outline:2px solid var(--teal);outline-offset:2px;}
+  .panel[hidden]{display:none;}
+
+  /* Expert callbacks: the promise made to the customer, with the time left to keep it */
+  .cb{display:grid;grid-template-columns:96px minmax(0,1fr) auto;gap:16px;align-items:center;padding:14px 16px;
+    background:var(--surface);border:1px solid var(--border);border-radius:12px;margin-bottom:8px;}
+  .cb.due{border-color:rgba(255,77,106,.55);background:linear-gradient(90deg,rgba(255,77,106,.09),var(--surface) 45%);}
+  .cb.closed{opacity:.55;}
+  .cb-clock{font-family:var(--fh);font-weight:800;font-size:26px;font-variant-numeric:tabular-nums;line-height:1;}
+  .cb-clock small{display:block;font:500 11.5px var(--fb);color:var(--text3);margin-top:5px;}
+  .cb.due .cb-clock{color:var(--red);}
+  .cb-who{font-weight:600;font-size:15px;}
+  .cb-who a{color:var(--teal);text-decoration:none;font-variant-numeric:tabular-nums;margin-left:6px;font-weight:500;}
+  .cb-sub{color:var(--text2);font-size:13px;margin-top:3px;line-height:1.5;}
+  .cb-offer{display:inline-block;margin-top:6px;font-size:12.5px;padding:3px 9px;border-radius:6px;background:var(--bg2);
+    border:1px solid var(--border2);}
+  .cb-actions{display:flex;gap:6px;}
+  .re-btn{border:1px solid var(--border2);background:var(--bg2);color:var(--text);border-radius:8px;padding:7px 12px;
+    font:600 12.5px var(--fb);cursor:pointer;}
+  .re-btn:hover{border-color:var(--teal3);}
+  .re-btn.ok{background:var(--teal-dim);color:var(--teal);border-color:var(--teal3);}
+
+  /* Leads */
+  .lead{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1.4fr) 92px;gap:16px;padding:13px 16px;
+    background:var(--surface);border-top:1px solid var(--border);align-items:start;}
+  .lead:first-child{border-top:0;}
+  .leads{border:1px solid var(--border);border-radius:12px;overflow:hidden;}
+  .lead-name{font-weight:600;}
+  .lead-phone{color:var(--text2);font-size:12.5px;font-variant-numeric:tabular-nums;margin-top:2px;}
+  .lead-want{font-size:13.5px;line-height:1.55;}
+  .lead-want b{font-weight:600;}
+  .lead-notes{color:var(--text2);font-size:12.5px;margin-top:4px;line-height:1.5;}
+  .temp{display:inline-block;font:600 11.5px var(--fb);padding:3px 9px;border-radius:999px;border:1px solid var(--border2);
+    color:var(--text2);}
+  .temp.hot{color:var(--red);border-color:rgba(255,77,106,.45);}
+  .temp.warm{color:var(--amber);border-color:rgba(245,166,35,.45);}
+  .lead-status{font-size:11.5px;color:var(--text3);margin-top:6px;}
+  @media (max-width:800px){.lead,.cb{grid-template-columns:1fr;}}
+
+  .proj{display:flex;justify-content:space-between;gap:12px;padding:11px 16px;background:var(--surface);
+    border-top:1px solid var(--border);font-size:14px;}
+  .proj:first-child{border-top:0;}
+  .proj span{color:var(--text3);font-size:12.5px;white-space:nowrap;}
+  .plan{margin-bottom:1.3rem;}
+  .plan h3,.docs-h{font-family:var(--fh);font-size:15px;font-weight:700;margin:0 0 8px;}
+  .docs-h{margin-top:1.6rem;}
+  .plan-scroll{overflow-x:auto;border:1px solid var(--border);border-radius:12px;}
+  .plan table{width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums;}
+  .plan th{text-align:left;font-weight:600;color:var(--text3);font-size:12px;padding:9px 12px;background:var(--bg2);white-space:nowrap;}
+  .plan td{padding:9px 12px;border-top:1px solid var(--border);vertical-align:top;}
+  .plan td:first-child{font-weight:600;min-width:170px;}
+  .term{display:inline-block;margin:0 10px 2px 0;white-space:nowrap;color:var(--text2);}
+  .term b{color:var(--text3);font-weight:500;margin-right:3px;}
+  .empty{padding:2rem;text-align:center;color:var(--text2);border:1px dashed var(--border2);border-radius:12px;line-height:1.6;}
+
+  .side-card{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:18px;margin-bottom:1rem;}
+  .side-card h2{font-family:var(--fh);font-size:17px;font-weight:700;margin-bottom:4px;}
+  .side-card p{color:var(--text2);font-size:13px;line-height:1.55;margin-bottom:12px;}
+  .side-card .form-input,.side-card textarea{width:100%;margin-bottom:8px;}
+  .side-card textarea{min-height:110px;font-family:var(--fb);}
+  .side-card .btn-primary{width:100%;justify-content:center;}
+  .flow{font-size:13px;color:var(--text2);line-height:1.6;padding-left:18px;}
+  .flow li{margin-bottom:4px;}
+</style>
+
+<div class="re-head">
+  <div>
+    <h1>Property sales calls</h1>
+    <p>The AI consultant calls your customers in Bangla or English, finds out what they want, explains the right
+      project — price, offers, installments, benefits — and hands price talks to your expert within
+      {{ expert_minutes }} minutes.</p>
+  </div>
+  {% if businesses|length > 1 %}
+  <form method="get" class="biz">
+    <select class="form-select" name="kb" onchange="this.form.submit()" aria-label="Company">
+      {% for b in businesses %}<option value="{{ b }}" {% if b == business %}selected{% endif %}>{{ b }}</option>{% endfor %}
+    </select>
+  </form>
+  {% endif %}
+</div>
+
+{% if not business %}
+<div class="empty">
+  No property company yet. Load the sample company to try it: 8 projects (plots, flats, a ready flat, hotel shares,
+  shops, a duplex villa) with prices, offers and installment plans in Bangla and English.
+  <form method="post" action="{{ url_for('realestate_sample') }}"><button class="btn-primary" style="margin-top:12px">
+    <i class="ti ti-download"></i> Load sample company</button></form>
+</div>
+{% else %}
+
+{% if sample %}
+<div class="re-sample" role="note">
+  <i class="ti ti-alert-triangle"></i>
+  <span><b>{{ profile.company_en }}</b> and its projects are sample data with made-up prices. Replace them with your
+    real projects in <a href="{{ url_for('knowledge', kb=business) }}">Knowledge</a> before calling real customers.</span>
+  <form method="post" action="{{ url_for('realestate_sample') }}"><button class="re-btn">Reload sample</button></form>
+</div>
+{% endif %}
+{% if not has_live_key %}
+<div class="re-sample" role="alert"><i class="ti ti-key"></i>
+  <span>Sales calls run on Gemini Live. Add a Gemini API key in <a href="{{ url_for('settings') }}">Settings</a>.</span></div>
+{% endif %}
+
+<div class="re-layout">
+  <section>
+    <div class="re-tabs" role="tablist">
+      <button class="re-tab" role="tab" data-tab="callbacks" aria-selected="{{ 'true' if tab == 'callbacks' else 'false' }}">
+        <i class="ti ti-phone-call"></i> Expert callbacks
+        <span class="n {% if pending %}alert{% endif %}" id="pending-n">{{ pending }}</span></button>
+      <button class="re-tab" role="tab" data-tab="leads" aria-selected="{{ 'true' if tab == 'leads' else 'false' }}">
+        <i class="ti ti-users"></i> Customers <span class="n">{{ leads|length }}</span></button>
+      <button class="re-tab" role="tab" data-tab="projects" aria-selected="{{ 'true' if tab == 'projects' else 'false' }}">
+        <i class="ti ti-building"></i> Projects <span class="n">{{ docs|length }}</span></button>
+    </div>
+
+    <div class="panel" data-panel="callbacks" {% if tab != 'callbacks' %}hidden{% endif %}>
+      {% for c in callbacks %}
+      <div class="cb {% if c.status != 'pending' %}closed{% endif %}" data-due="{{ c.due_at }}" data-status="{{ c.status }}">
+        <div class="cb-clock">{% if c.status == 'pending' %}<span class="left">–:––</span><small>to call back</small>
+          {% else %}<i class="ti ti-check"></i><small>{{ "called" if c.status == 'done' else "not reached" }}</small>{% endif %}</div>
+        <div>
+          <div class="cb-who">{{ c.name or "Customer" }}<a href="tel:{{ c.phone }}">{{ c.phone }}</a></div>
+          <div class="cb-sub">{{ reason_label.get(c.reason, c.reason or "Callback") }}{% if c.project %} · {{ c.project }}{% endif %}
+            {% if c.notes %}<br>{{ c.notes }}{% endif %}</div>
+          {% if c.customer_offer %}<span class="cb-offer">Customer asks: {{ c.customer_offer }}</span>{% endif %}
+        </div>
+        {% if c.status == 'pending' %}
+        <form class="cb-actions" method="post" action="{{ url_for('realestate_callback_done', cb_id=c.id, kb=business) }}">
+          <button class="re-btn ok" name="status" value="done">Called</button>
+          <button class="re-btn" name="status" value="unreached">Not reached</button>
+        </form>
+        {% endif %}
+      </div>
+      {% else %}
+      <div class="empty">No callbacks yet. When a customer wants to negotiate or book, the AI promises an expert call
+        within {{ expert_minutes }} minutes and it appears here with a countdown.</div>
+      {% endfor %}
+    </div>
+
+    <div class="panel" data-panel="leads" {% if tab != 'leads' %}hidden{% endif %}>
+      {% if leads %}
+      <div class="leads">
+        {% for l in leads %}
+        <div class="lead">
+          <div>
+            <div class="lead-name">{{ l.name or "Unknown name" }}</div>
+            <div class="lead-phone">{{ l.phone }}</div>
+            <div class="lead-status">{{ l.status|replace("_", " ") }} · {{ l.updated_at[:16] }}</div>
+          </div>
+          <div>
+            <div class="lead-want">
+              {% if l.interest %}<b>{{ interest_label.get(l.interest, l.interest) }}</b>{% endif %}
+              {% if l.project %} · {{ l.project }}{% endif %}
+              {% if l.size %} · {{ l.size }}{% endif %}
+              {% if l.budget %} · budget {{ l.budget }}{% endif %}
+              {% if l.payment %} · {{ l.payment|replace("_", " ") }}{% endif %}
+              {% if l.purpose %} · for {{ l.purpose|replace("_", " ") }}{% endif %}
+              {% if l.timeline %} · {{ l.timeline }}{% endif %}
+              {% if l.location %} · {{ l.location }}{% endif %}
+            </div>
+            {% if l.notes %}<div class="lead-notes">{{ l.notes }}</div>{% endif %}
+          </div>
+          <div>{% if l.temperature %}<span class="temp {{ l.temperature }}">{{ l.temperature }}</span>{% endif %}</div>
+        </div>
+        {% endfor %}
+      </div>
+      {% else %}
+      <div class="empty">No customers yet. Call someone from the panel on the right: what they want is saved here
+        during the call.</div>
+      {% endif %}
+    </div>
+
+    <div class="panel" data-panel="projects" {% if tab != 'projects' %}hidden{% endif %}>
+      {% for project, rows in plans.items() %}
+      <div class="plan">
+        <h3>{{ project }}</h3>
+        <div class="plan-scroll"><table>
+          <thead><tr><th>Unit</th><th>Price</th><th>Down payment</th><th>Monthly installment</th><th>One-time price</th></tr></thead>
+          <tbody>{% for r in rows %}<tr><td>{{ r.unit }}</td><td>{{ r.price }}</td><td>{{ r.down }}</td>
+            <td>{% for m, v in r.monthly %}<span class="term"><b>{{ m }} mo</b> {{ v }}</span>{% endfor %}</td>
+            <td>{{ r.one_time }}</td></tr>{% endfor %}</tbody>
+        </table></div>
+      </div>
+      {% endfor %}
+      {% if docs %}
+      <h3 class="docs-h">Documents the AI answers from</h3>
+      <div class="leads">
+        {% for d in docs|reverse %}<div class="proj">{{ d.title }}<span>{{ d.chunk_count }} passages</span></div>{% endfor %}
+      </div>
+      <p style="color:var(--text2);font-size:13px;margin-top:10px">The AI answers only from these documents. Edit them in
+        <a href="{{ url_for('knowledge', kb=business) }}">Knowledge</a>.</p>
+      {% else %}
+      <div class="empty">No project documents. Add them in <a href="{{ url_for('knowledge', kb=business) }}">Knowledge</a>.</div>
+      {% endif %}
+    </div>
+  </section>
+
+  <aside>
+    <div class="side-card">
+      <h2>Call a customer</h2>
+      <p>Farzia from {{ profile.company_en }} greets them by name and starts the conversation.</p>
+      <form method="post" action="{{ url_for('realestate_call', kb=business) }}">
+        <input class="form-input" name="name" placeholder="Customer name" aria-label="Customer name">
+        <input class="form-input" name="number" placeholder="01XXXXXXXXX" inputmode="tel" required aria-label="Mobile number">
+        <button class="btn-primary"><i class="ti ti-phone-outgoing"></i> Call now</button>
+      </form>
+    </div>
+    <div class="side-card">
+      <h2>Call a list</h2>
+      <p>One customer per line: name, number. They are called one after another.</p>
+      <form method="post" action="{{ url_for('realestate_call', kb=business) }}">
+        <textarea class="form-input" name="numbers" placeholder="Rahim Uddin, 017XXXXXXXX&#10;Salma Khatun, 018XXXXXXXX" aria-label="Customer list" required></textarea>
+        <button class="btn-primary"><i class="ti ti-list-numbers"></i> Call the list</button>
+      </form>
+    </div>
+    <div class="side-card">
+      <h2>What the AI does on a call</h2>
+      <ol class="flow">
+        <li>Checks it's the right person and a good time</li>
+        <li>Asks what they want: plot, flat, hotel share… purpose, area, budget, installments</li>
+        <li>Explains the matching project: price, booking money, monthly installment, offer, benefits</li>
+        <li>Saves their interest here as it learns it</li>
+        <li>Price talk or ready to book → "our expert will call you within {{ expert_minutes }} minutes"</li>
+      </ol>
+    </div>
+  </aside>
+</div>
+{% endif %}
+
+<script>
+(() => {
+  const tabs = document.querySelectorAll(".re-tab");
+  tabs.forEach(t => t.addEventListener("click", () => {
+    tabs.forEach(x => x.setAttribute("aria-selected", x === t ? "true" : "false"));
+    document.querySelectorAll(".panel").forEach(p => p.hidden = p.dataset.panel !== t.dataset.tab);
+    const u = new URL(location); u.searchParams.set("tab", t.dataset.tab); history.replaceState(null, "", u);
+  }));
+
+  // Countdown to each promised expert call (due times are stored in UTC).
+  const due = s => new Date(s.replace(" ", "T") + "Z").getTime();
+  function tick() {
+    document.querySelectorAll('.cb[data-status="pending"]').forEach(cb => {
+      const left = Math.round((due(cb.dataset.due) - Date.now()) / 1000);
+      const el = cb.querySelector(".left"), small = cb.querySelector("small");
+      const a = Math.abs(left);
+      el.textContent = (left < 0 ? "+" : "") + Math.floor(a / 60) + ":" + String(a % 60).padStart(2, "0");
+      small.textContent = left < 0 ? "overdue" : "to call back";
+      cb.classList.toggle("due", left < 60);
+    });
+  }
+  tick(); setInterval(tick, 1000);
+
+  // A new promise made on a live call: chime and reload so the expert sees it at once.
+  const known = new Set([...document.querySelectorAll('.cb[data-status="pending"]')].map(c => c.dataset.due));
+  const biz = {{ business|tojson }};
+  function chime() {
+    try {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      [880, 1175].forEach((f, i) => {
+        const o = ctx.createOscillator(), g = ctx.createGain();
+        o.frequency.value = f; o.connect(g); g.connect(ctx.destination);
+        g.gain.setValueAtTime(.18, ctx.currentTime + i * .22);
+        g.gain.exponentialRampToValueAtTime(.001, ctx.currentTime + i * .22 + .2);
+        o.start(ctx.currentTime + i * .22); o.stop(ctx.currentTime + i * .22 + .21);
+      });
+    } catch (e) {}
+  }
+  if (biz) setInterval(async () => {
+    try {
+      const rows = await (await fetch("/api/realestate/callbacks?kb=" + encodeURIComponent(biz))).json();
+      if (rows.some(r => !known.has(r.due_at))) {
+        chime();
+        setTimeout(() => location.href = location.pathname + "?kb=" + encodeURIComponent(biz) + "&tab=callbacks", 900);
+      }
+    } catch (e) {}
+  }, 5000);
+})();
+</script>
+{% endblock %}

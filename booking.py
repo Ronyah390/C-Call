@@ -105,15 +105,59 @@ def bn_num(value) -> str:
     return str(value).translate(_BN_DIGITS)
 
 
+def spoken_time_bn(hhmm: str, with_part: bool = True) -> str:
+    """'বিকেল ৪টা ২০' (or '৪টা ২০')."""
+    h, m = (int(x) for x in hhmm.split(":"))
+    part = "রাত" if h >= 21 or h < 4 else _PART_BN[part_of_day(hhmm)]
+    clock = f"{bn_num(h % 12 or 12)}টা" + (f" {bn_num(m)}" if m else "")
+    return f"{part} {clock}" if with_part else clock
+
+
+def spoken_day_bn(day: str) -> str:
+    d = dt.date.fromisoformat(day)
+    today = now_local().date()
+    prefix = "আজ " if d == today else "কাল " if d == today + dt.timedelta(days=1) else ""
+    return f"{prefix}{WEEKDAY_BN[d.weekday()]}, {bn_num(d.day)} {MONTHS_BN[d.month - 1]}"
+
+
 def spoken_when_bn(day: str, hhmm: str) -> str:
     """'শনিবার, ১২ ডিসেম্বর, বিকেল ৪টা ২০' — said aloud by the local voice."""
-    d = dt.date.fromisoformat(day)
-    h, m = (int(x) for x in hhmm.split(":"))
-    part = _PART_BN[part_of_day(hhmm)]
-    if h >= 21 or h < 4:
-        part = "রাত"
-    clock = f"{bn_num(h % 12 or 12)}টা" + (f" {bn_num(m)}" if m else "")
-    return f"{WEEKDAY_BN[d.weekday()]}, {bn_num(d.day)} {MONTHS_BN[d.month - 1]}, {part} {clock}"
+    return f"{spoken_day_bn(day)}, {spoken_time_bn(hhmm)}"
+
+
+def spoken_schedule_bn(text: str) -> str:
+    """'শনিবার থেকে বৃহস্পতিবার, সকাল ১০টা থেকে দুপুর ১টা' — a doctor's sitting days, said aloud."""
+    try:
+        rows = parse_schedule(text)
+    except BookingError:
+        return ""
+    by_hours: dict[tuple[str, str], list[int]] = {}
+    for d, s, e in rows:
+        by_hours.setdefault((s, e), []).append(d)
+    parts = []
+    for (s, e), days in by_hours.items():
+        order = sorted(set(days), key=lambda d: (d - 5) % 7)          # week starts on Saturday
+        keys = [(d - 5) % 7 for d in order]
+        if len(order) >= 3 and keys == list(range(keys[0], keys[0] + len(keys))):
+            names = f"{WEEKDAY_BN[order[0]]} থেকে {WEEKDAY_BN[order[-1]]}"
+        else:
+            names = ", ".join(WEEKDAY_BN[d] for d in order[:-1]) + (" আর " if len(order) > 1 else "") \
+                + WEEKDAY_BN[order[-1]]
+        parts.append(f"{names}, {spoken_time_bn(s)} থেকে {spoken_time_bn(e)}")
+    return "; ".join(parts)
+
+
+def spoken_slots_bn(slots: list[dict], limit: int = 3) -> str:
+    """'খালি সময় আছে — শনিবার, ১২ ডিসেম্বর, বিকেল ৪টা ২০, ৪টা ৪০ আর ৫টা। কোন সময়টা নেবেন?'"""
+    day = slots[0]["date"]
+    same = [s for s in slots if s["date"] == day][:limit]
+    times, last_part = [], None
+    for s in same:
+        part = spoken_time_bn(s["time"]).split()[0]
+        times.append(spoken_time_bn(s["time"], with_part=part != last_part))
+        last_part = part
+    joined = times[0] if len(times) == 1 else ", ".join(times[:-1]) + " আর " + times[-1]
+    return f"খালি সময় আছে — {spoken_day_bn(day)}, {joined}। কোন সময়টা নেবেন?"
 
 
 def time_label(hhmm: str) -> str:
@@ -327,16 +371,48 @@ def doctor_directory(business: str) -> str:
     return "\n".join(lines)
 
 
+_FIND_STOPWORDS = {
+    "আমার", "আমি", "আমাকে", "আমাদের", "আপনার", "আপনি", "হচ্ছে", "হয়", "হয়", "হয়েছে", "হয়েছে", "হলে", "থেকে",
+    "অনেক", "খুব", "একটু", "কয়েকদিন", "কয়েকদিন", "দিন", "দিনে", "সমস্যা", "ডাক্তার", "ডাক্তারের", "দেখাতে", "দেখাবো",
+    "চাই", "চাচ্ছি", "করে", "করতে", "করব", "আছে", "এবং", "কি", "কী", "না", "জন্য", "আর", "একটা", "এই", "সেই",
+    "লাগছে", "লাগে", "যাবে", "হবে", "নিতে", "নেওয়া", "অ্যাপয়েন্টমেন্ট", "সিরিয়াল", "my", "the", "a",
+    "doctor", "want", "have", "problem", "and", "for", "to", "i",
+    "দেখা", "দেখি", "দেখবো", "দেখব", "দেখান", "পাচ্ছি", "হ্যাঁ", "জি", "হ্যালো", "ভাই", "আপা", "তো", "এটা", "ওটা",
+    "দিচ্ছেন", "বলছি", "বলেন", "শুনছেন", "ঠিক", "আছেন", "ভালো", "আচ্ছা", "hello", "yes", "ok", "okay",
+}
+
+
+_FIND_SYNONYMS = {
+    "কার্ডিও": "হৃদরোগ", "ডেন্টাল": "দন্ত", "ডার্মা": "চর্ম", "চর্ম": "চর্ম", "পেডিয়া": "শিশু", "গাইনো": "গাইনি",
+    "অর্থো": "হাড়", "ইউরো": "মূত্ররোগ", "নেফ্রো": "কিডনি", "পালমো": "বক্ষব্যাধি", "সাইকি": "মানসিক",
+    "গ্যাস্ট্রো": "পরিপাকতন্ত্র", "অনকো": "ক্যান্সার", "সার্জ": "সার্জারি", "সার্জন": "সার্জারি",
+    "ঠান্ডা": "সর্দি-কাশি জ্বর","ঠাণ্ডা": "সর্দি-কাশি জ্বর", "সর্দি": "সর্দি-কাশি", "বাচ্চা": "শিশু শিশুর শিশুদের",
+    "ছেলে": "শিশু", "মেয়ের": "শিশু", "হার্ট": "হৃদরোগ হার্টের", "প্রেশার": "রক্তচাপ", "সুগার": "ডায়াবেটিস",
+    "পেট": "পেট গ্যাস্ট্রিক", "চোখ": "চক্ষু", "কান": "কানে", "গলা": "গলা টনসিল", "দাঁত": "দন্ত",
+    "চামড়া": "চর্ম", "চুলকানি": "চর্ম", "হাঁটু": "জোড়া হাড়", "কোমর": "কোমর", "প্রেগন্যান্ট": "গাইনি গর্ভকালীন",
+    "fever": "জ্বর", "cold": "সর্দি-কাশি", "child": "শিশু", "heart": "হৃদরোগ", "tooth": "দন্ত", "eye": "চক্ষু",
+}
+
+
 def find_doctors(business: str, query: str, limit: int = 3) -> dict:
     """Best-matching active doctors for a problem, department or name (for agents that cannot hold the whole
     directory in their context, like the local model). Bangla-aware: 'মাথা' matches 'মাথাব্যথা'."""
     import rag
     q = (query or "").strip().lower()
-    words = {w for w in rag.tokens(q) if len(w) >= 2} | {w for w in re.split(r"[\s,।?]+", q) if len(w) >= 2}
+    words = {w for w in rag.tokens(q) if len(w) >= 2} | {w for w in re.split(r"[\s,।?!.]+", q) if len(w) >= 2}
+    words -= _FIND_STOPWORDS
+    for w in list(words):                    # everyday words → the words doctors' lists use
+        for key, extra in _FIND_SYNONYMS.items():
+            if w.startswith(key):
+                words |= set(extra.split())
     scored = []
     for d in doctors(business, active_only=True):
         dept, exp, name = (d["department"] or "").lower(), (d["expertise"] or "").lower(), (d["name"] or "").lower()
-        score = sum(2 for w in words if w in dept) + sum(1 for w in words if w in exp) + sum(3 for w in words if w in name)
+        exp_words = set(re.split(r"[\s,।/()\-]+", exp))
+        dept_words = [x for x in re.split(r"[\s,()/\-]+", dept) if len(x) >= 3]
+        score = (sum(2 for w in words if len(w) >= 3 and any(x.startswith(w) or w.startswith(x) for x in dept_words))
+                 + sum(2 if w in exp_words else 1 for w in words if len(w) >= 3 and w in exp)
+                 + sum(3 for w in words if len(w) >= 3 and w in name.replace("ডা.", "")))
         if score:
             scored.append((score, d))
     scored.sort(key=lambda x: -x[0])
@@ -708,9 +784,17 @@ def run_tool(name: str, args: dict, ctx: dict) -> dict:
         return {"status": "failed", "error": f"bad arguments: {exc}"}
 
 
-def agent_instructions(business: str, caller_phone: str = "", compact: bool = False) -> str:
+def call_facts(caller_phone: str = "") -> str:
+    """What changes during a day: the clock and the caller (sent with each turn when the prompt is cached)."""
+    return (f"Time now: {now_local().strftime('%H:%M')} Bangladesh time."
+            + (f" The caller's phone number is {caller_phone}." if caller_phone else ""))
+
+
+def agent_instructions(business: str, caller_phone: str = "", compact: bool = False, stable: bool = False) -> str:
     """The booking part of the agent's instructions: today, the caller, the doctors and the rules.
-    compact=True (small local models): departments only — the agent looks doctors up with find_doctors."""
+    compact=True (small local models): departments only — the agent looks doctors up with find_doctors.
+    stable=True: leave out the clock and the caller (see call_facts), so the text is the same all day
+    and a local model can reuse its cached prompt across turns and calls."""
     directory = doctor_directory(business)
     if not directory:
         return ""
@@ -723,12 +807,13 @@ def agent_instructions(business: str, caller_phone: str = "", compact: bool = Fa
     else:
         doctors_part = "\n\nDOCTORS (use doctor_id in the booking tools):\n" + directory
     return (
-        f"\n\nTODAY is {WEEKDAY_NAMES[now.weekday()]} {now.date().isoformat()} ({WEEKDAY_BN[now.weekday()]}), "
-        f"time {now.strftime('%H:%M')} Bangladesh time. Work out dates like 'কাল', 'পরশু' or 'রবিবার' from this."
+        f"\n\nTODAY is {WEEKDAY_NAMES[now.weekday()]} {now.date().isoformat()} ({WEEKDAY_BN[now.weekday()]})"
+        + ("" if stable else f", time {now.strftime('%H:%M')} Bangladesh time")
+        + ". Work out dates like 'কাল', 'পরশু' or 'রবিবার' from this."
         + "\nNEXT DAYS: " + ", ".join(
             f"{'কাল ' if i == 1 else 'পরশু ' if i == 2 else ''}{WEEKDAY_BN[d.weekday()]} = {d.isoformat()}"
             for i, d in ((i, now.date() + dt.timedelta(days=i)) for i in range(1, 8)))
-        + (f"\nThe caller's phone number is {caller_phone}." if caller_phone else "")
+        + (f"\nThe caller's phone number is {caller_phone}." if caller_phone and not stable else "")
         + doctors_part
         + "\n\nAPPOINTMENT BOOKING — follow these steps, keep the conversation moving, never leave silence:\n"
         + ("1. Find the right doctor: call find_doctors with the caller's problem, then suggest the best match "

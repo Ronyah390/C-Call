@@ -1502,6 +1502,128 @@ def appointments_call():
     return redirect(url_for("appointments_page", kb=business, tab=request.form.get("tab") or None))
 
 
+# ---------------------------------------------------------------------------
+# Real estate sales calls
+# ---------------------------------------------------------------------------
+
+def _re_business() -> str:
+    import realestate
+    names = realestate.businesses()
+    asked = _kb_name(request.values.get("kb")) if request.values.get("kb") else ""
+    return asked if asked in names else (names[0] if names else "")
+
+
+@app.route("/realestate")
+def realestate_page():
+    import rag
+    import realestate
+    business = _re_business()
+    prof = realestate.profile(business) if business else {}
+    leads = realestate.leads(business) if business else []
+    cbs = realestate.callbacks(business) if business else []
+    docs = rag.documents(business) if business else []
+    from realestate_data import _words
+    plans: dict[str, list[dict]] = {}
+    for u in realestate.units(business) if business else []:
+        plans.setdefault(u["project_en"], []).append({
+            "unit": u["unit_en"], "price": _words(u["price"], False), "down": _words(u["down"], False),
+            "monthly": [(m, _words(v, False).replace("Tk ", "")) for m, v in u["monthly"].items()],
+            "one_time": _words(u["one_time"], False) if u["one_time"] else "—"})
+    cfg = call_runner.ai_agent_config()
+    return render_template(
+        "realestate.html", business=business, businesses=realestate.businesses(), profile=prof,
+        leads=leads, callbacks=cbs, pending=sum(1 for c in cbs if c["status"] == "pending"),
+        docs=docs, plans=plans, sample=any(d["source"] == "sample" for d in docs), has_live_key=bool(cfg.gemini_api_key),
+        expert_minutes=realestate.EXPERT_MINUTES, tab=request.args.get("tab") or "callbacks")
+
+
+@app.route("/realestate/sample", methods=["POST"])
+def realestate_sample():
+    import realestate
+    try:
+        out = realestate.load_sample()
+        flash(f"Loaded the sample property company with {out['documents']} documents.", "success")
+        return redirect(url_for("realestate_page", kb=out["business"], tab="projects"))
+    except Exception as exc:
+        flash(f"Sample not loaded: {exc}", "error")
+        return redirect(url_for("realestate_page"))
+
+
+@app.route("/realestate/call", methods=["POST"])
+def realestate_call():
+    import booking
+    business = _re_business()
+    lines = [x for x in re.split(r"[\r\n]+", request.form.get("numbers", "")) if x.strip()]
+    if not lines:
+        lines = [f"{request.form.get('name', '').strip()},{request.form.get('number', '').strip()}"]
+    people, bad = [], []
+    for line in lines[:200]:
+        parts = [x.strip() for x in re.split(r"[,\t;]", line) if x.strip()]
+        number = next((x for x in parts if re.search(r"\d{6}", x)), "")
+        name = " ".join(x for x in parts if x != number)
+        try:
+            people.append((booking.clean_phone(number), name))
+        except Exception:
+            bad.append(line.strip())
+    if not business or not people:
+        flash("Add a valid Bangladesh mobile number." if business else "Load a property company first.", "error")
+        return redirect(url_for("realestate_page", kb=business or None))
+    try:
+        if len(people) == 1:
+            call_runner.start_ai_call(people[0][0], name=people[0][1], kb=business)
+            flash(f"Calling {people[0][1] or mask_number(people[0][0])}. The AI consultant will explain the "
+                  "projects and save what they want.", "success")
+        else:
+            _re_call_list(business, people)
+            flash(f"Calling {len(people)} customers one after another.", "success")
+    except Exception as exc:
+        flash(f"Call not started: {exc}", "error")
+    if bad:
+        flash(f"Skipped {len(bad)} line(s) without a valid mobile number: {', '.join(bad[:3])}", "error")
+    return redirect(url_for("realestate_page", kb=business, tab="leads"))
+
+
+def _re_call_list(business: str, people: list[tuple[str, str]]) -> None:
+    """Call a list one customer at a time: the next call starts when the previous one has ended."""
+    import threading
+    import time
+
+    def work():
+        for number, name in people:
+            try:
+                call_id = call_runner.start_ai_call(number, name=name, kb=business)
+            except Exception as exc:
+                print(f"[realestate] call to {mask_number(number)} not started: {exc}", flush=True)
+                continue
+            deadline = time.monotonic() + 15 * 60
+            while time.monotonic() < deadline:
+                time.sleep(3)
+                row = db.query_one("SELECT status FROM calls WHERE id = %s", (call_id,))
+                if not row or row["status"] not in ("initiated", "ringing", "answered", "in_progress", "connected"):
+                    break
+            time.sleep(5)
+    threading.Thread(target=work, daemon=True).start()
+
+
+@app.route("/realestate/callbacks/<int:cb_id>", methods=["POST"])
+def realestate_callback_done(cb_id: int):
+    import realestate
+    status = request.form.get("status", "done")
+    realestate.mark_callback(cb_id, status if status in ("done", "unreached") else "done")
+    if request.headers.get("X-Requested-With") == "fetch":
+        return jsonify({"ok": True})
+    return redirect(url_for("realestate_page", kb=_re_business()))
+
+
+@app.route("/api/realestate/callbacks")
+def api_realestate_callbacks():
+    import realestate
+    business = _re_business()
+    rows = realestate.callbacks(business, status="pending") if business else []
+    return jsonify([{k: r[k] for k in ("id", "phone", "name", "project", "reason", "customer_offer", "notes",
+                                       "due_at")} for r in rows])
+
+
 @app.route("/appointments/doctors/sample", methods=["POST"])
 def appointments_sample_doctors():
     import demo_doctors

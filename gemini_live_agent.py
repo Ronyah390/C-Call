@@ -40,6 +40,10 @@ _VOICE_RULES = (
     "a calm medium pace and a warm, friendly customer-care tone, unless the caller uses another language "
     "(then answer in their language). Keep every answer short: usually one or two short sentences. "
     "Never read out lists, markdown, symbols or emojis. "
+    "This is a two-way conversation: the caller may speak while you are talking, and then you are cut off. "
+    "When that happens, do NOT start your previous sentence again — listen to what they just said and answer "
+    "that. Never repeat a sentence you already said in this call; if you must come back to a point, say it "
+    "differently and shorter. "
     "General knowledge questions may be answered briefly. Business facts are different: NEVER invent the "
     "business's prices, doctors, schedules, address, phone numbers, offers, stock, warranty or delivery times. "
     "When the caller says goodbye or the conversation is clearly finished, say a short goodbye and then call "
@@ -49,7 +53,7 @@ _VOICE_RULES = (
 _RAG_RULES = (
     "\n\nKNOWLEDGE BASE TOOL: for ANY question about this business (services, prices, fees, doctors or staff, "
     "schedules, availability, address, policies, products, offers), first say a very short natural phrase "
-    "such as 'একটু দেখে বলছি…' or 'জি, দেখছি…', then call search_knowledge with a clear search query "
+    "such as 'একটু দেখে বলছি…' or 'জি, দেখছি…' (in English: 'Let me check…'), then call search_knowledge with a clear search query "
     "(the caller's question, rewritten to be self-contained, in Bangla or English). Answer ONLY from what "
     "the tool returns, in one or two short sentences. If the result does not contain the answer, say "
     "politely that a representative will confirm it. Do not search for greetings or small talk. "
@@ -97,8 +101,10 @@ def call_context(cfg: AgentConfig, caller_phone: str = "", call_id: int | None =
     """Per-call state shared by the tools: which features are on, who is calling, the slot-hold key."""
     import booking
     use_booking = cfg.booking and bool(booking.doctors(cfg.kb, active_only=True))
+    import realestate
     return {"business": cfg.kb, "caller_phone": caller_phone, "call_id": call_id,
-            "hold_ref": booking.new_hold_ref(), "rag": _rag_ready(cfg), "booking": use_booking}
+            "hold_ref": booking.new_hold_ref(), "rag": _rag_ready(cfg), "booking": use_booking,
+            "realestate": realestate.is_real_estate(cfg.kb), "customer_name": cfg.customer_name}
 
 
 def live_instructions(cfg: AgentConfig, ctx: dict) -> str:
@@ -112,6 +118,9 @@ def live_instructions(cfg: AgentConfig, ctx: dict) -> str:
     if ctx.get("booking"):
         import booking
         prompt += booking.agent_instructions(cfg.kb, ctx.get("caller_phone", ""))
+    if ctx.get("realestate"):
+        import realestate
+        prompt += realestate.agent_instructions(cfg.kb, ctx)
     return prompt
 
 
@@ -137,6 +146,10 @@ def _tools(ctx: dict) -> list:
     if ctx.get("booking"):
         import booking
         decls[:0] = [{**d, "behavior": "BLOCKING"} for d in booking.TOOL_DECLARATIONS]
+    if ctx.get("realestate"):
+        import realestate
+        decls[:0] = [{**d, "behavior": "NON_BLOCKING" if d["name"] in realestate.SILENT_TOOLS else "BLOCKING"}
+                     for d in realestate.TOOL_DECLARATIONS]
     return [{"functionDeclarations": decls}]
 
 
@@ -197,6 +210,10 @@ def run_tool(cfg: AgentConfig, name: str, args: dict, ctx: dict) -> tuple[dict, 
         return {"result": result}, f"search: {query} → {len(context)} chars ({mode}, {ms} ms)"
     if name == "end_call":
         return {"result": "ok"}, "end_call"
+    import realestate
+    if name in realestate.TOOL_NAMES:
+        result = realestate.run_tool(name, args, ctx)
+        return result, f"{name} {json.dumps(args, ensure_ascii=False)} → {json.dumps(result, ensure_ascii=False)}"
     import booking
     if name in booking.TOOL_NAMES:
         result = booking.run_tool(name, args, ctx)
@@ -205,6 +222,15 @@ def run_tool(cfg: AgentConfig, name: str, args: dict, ctx: dict) -> tuple[dict, 
             brief["slots"] = [s["label"] for s in result["slots"]]
         return result, f"{name} {json.dumps(args, ensure_ascii=False)} → {json.dumps(brief, ensure_ascii=False)}"
     return {"error": f"unknown function {name}"}, f"unknown function {name}"
+
+
+def function_response(fc: dict, response: dict) -> dict:
+    """A tool result for Gemini. Note-taking tools answer silently, so the agent doesn't speak again after them."""
+    import realestate
+    out = {"id": fc.get("id", ""), "name": fc.get("name", ""), "response": response}
+    if fc.get("name") in realestate.SILENT_TOOLS:
+        out["scheduling"] = "SILENT"
+    return out
 
 
 def _connect(cfg: AgentConfig, ctx: dict, transcribe_input: bool = True, timeout: float = 15):
@@ -295,6 +321,17 @@ class GeminiLiveSession(AgentSession):
             if self._turn_audio_started and self._last_heard_at:
                 latency = max(0, int((self._turn_audio_started - self._last_heard_at) * 1000))
             call._emit("ai_reply", detail=self._said.strip(), response_ms=latency)
+        if self.ctx and self.ctx.get("realestate"):
+            import realestate
+            if self._heard.strip():
+                self.ctx.setdefault("heard_log", []).append(self._heard.strip())
+            try:
+                cb = realestate.ensure_promised_callback(self.ctx, self._said)
+                if cb:
+                    call._emit("ai_tool", detail=f"request_expert_callback (auto-saved: the agent promised a call) "
+                                                 f"→ {json.dumps(cb, ensure_ascii=False)}")
+            except Exception as exc:
+                print(f"[realestate] callback safety net failed: {exc}", flush=True)
         self._heard = ""
         self._said = ""
         self._turn_audio_started = 0.0
@@ -302,6 +339,9 @@ class GeminiLiveSession(AgentSession):
     def _play_search_filler(self) -> None:
         if not self._search_fillers or self._turn_audio_started or self._is_speaking():
             return
+        import re as _re
+        if _re.search(r"[A-Za-z]{3}", self._heard) and not _re.search(r"[\u0980-\u09FF]", self._heard):
+            return                                   # an English-speaking caller: no Bangla filler clip
         import random
         choices = [i for i in range(len(self._search_fillers)) if i != self._last_filler] or [0]
         i = random.choice(choices)
@@ -319,6 +359,13 @@ class GeminiLiveSession(AgentSession):
             for fc in calls:
                 t0 = time.monotonic()
                 name = fc.get("name", "")
+                if name == "end_call" and self._said.strip().endswith(("?", "?")):
+                    # the agent just asked something: hanging up now would cut the caller off mid-answer
+                    response, log = ({"result": "Not ended: you just asked a question. Wait for the answer."},
+                                     "end_call refused (question pending)")
+                    call._emit("ai_tool", detail=log, response_ms=0)
+                    responses.append(function_response(fc, response))
+                    continue
                 response, log = run_tool(self.cfg, name, fc.get("args") or {}, self.ctx)
                 ms = int((time.monotonic() - t0) * 1000)
                 if name == "end_call":
@@ -327,7 +374,7 @@ class GeminiLiveSession(AgentSession):
                     call._emit("ai_booking", detail=log, response_ms=ms)
                 else:
                     call._emit("ai_tool", detail=log, response_ms=ms)
-                responses.append({"id": fc.get("id", ""), "name": name, "response": response})
+                responses.append(function_response(fc, response))
             self._send({"toolResponse": {"functionResponses": responses}})
         threading.Thread(target=work, daemon=True).start()
 
@@ -506,7 +553,7 @@ def live_conversation(cfg: AgentConfig, turns: list[str], caller_phone: str = ""
                         response, log = run_tool(cfg, fc.get("name", ""), fc.get("args") or {}, ctx)
                         tools.append({"call": log, "ms": int((time.monotonic() - t1) * 1000),
                                       "at_ms": int((t1 - t0) * 1000)})
-                        responses.append({"id": fc.get("id", ""), "name": fc.get("name", ""), "response": response})
+                        responses.append(function_response(fc, response))
                     ws.send(json.dumps({"toolResponse": {"functionResponses": responses}}))
                 elif "error" in msg:
                     raise RuntimeError(json.dumps(msg["error"])[:300])

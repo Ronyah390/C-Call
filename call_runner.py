@@ -406,6 +406,8 @@ def start_ai_call(number: str, *, name: str = "", kb: str = "") -> int:
     cfg = ai_agent_config()
     if kb:
         cfg.kb = kb
+        import realestate
+        realestate.apply_profile(cfg, kb, name)        # a business with its own persona (e.g. real estate)
     problem = cfg.missing_key()
     if problem:
         raise RuntimeError(problem)

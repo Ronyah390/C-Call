@@ -170,3 +170,44 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_appointments_slot ON appointments (doctor_i
     WHERE status IN ('held', 'booked');
 CREATE INDEX IF NOT EXISTS appointments_date_idx ON appointments (business, appt_date);
 CREATE INDEX IF NOT EXISTS appointments_phone_idx ON appointments (patient_phone);
+
+CREATE TABLE IF NOT EXISTS re_leads (
+    id SERIAL PRIMARY KEY,
+    business TEXT NOT NULL DEFAULT 'default',
+    phone TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    interest TEXT NOT NULL DEFAULT '',
+    project TEXT NOT NULL DEFAULT '',
+    location TEXT NOT NULL DEFAULT '',
+    size TEXT NOT NULL DEFAULT '',
+    budget TEXT NOT NULL DEFAULT '',
+    payment TEXT NOT NULL DEFAULT '',
+    purpose TEXT NOT NULL DEFAULT '',
+    timeline TEXT NOT NULL DEFAULT '',
+    temperature TEXT NOT NULL DEFAULT '',
+    language TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'new',
+    call_id INTEGER,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS re_leads_phone_idx ON re_leads (business, phone);
+
+CREATE TABLE IF NOT EXISTS re_callbacks (
+    id SERIAL PRIMARY KEY,
+    business TEXT NOT NULL DEFAULT 'default',
+    lead_id INTEGER,
+    call_id INTEGER,
+    phone TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    project TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    customer_offer TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    due_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    done_at TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS re_callbacks_status_idx ON re_callbacks (business, status);

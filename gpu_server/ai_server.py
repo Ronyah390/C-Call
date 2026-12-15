@@ -27,7 +27,21 @@ OLLAMA = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
 TOKEN = os.environ.get("AI_SERVER_TOKEN", "").strip()
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "large-v3-turbo")   # beat large-v3 on 8 kHz Bangla in tests
 WHISPER_ON = WHISPER_MODEL.strip().lower() not in ("", "off", "0", "none")   # "off": Hishab only (saves GPU memory)
-WARM_LLM = os.environ.get("WARM_LLM", "hf.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB")
+def _agent_model() -> str:
+    """The local model the C-Call agent is set to use (Settings → AI_LOCAL_MODEL), so the server warms that one
+    and not a second model that would fight it for GPU memory."""
+    try:
+        import sqlite3
+        from pathlib import Path
+        db = Path(__file__).resolve().parent.parent / "instance" / "c_call_ivr.db"
+        with sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5) as c:
+            row = c.execute("SELECT value FROM app_settings WHERE key = 'AI_LOCAL_MODEL'").fetchone()
+        return (row[0] or "").strip() if row else ""
+    except Exception:
+        return ""
+
+
+WARM_LLM = (os.environ.get("WARM_LLM") or _agent_model() or "hf.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB")
 PRELOAD_PARLER = os.environ.get("PRELOAD_PARLER", "0") == "1"   # Indic Parler is gated: needs HF_TOKEN
 HISHAB_URL = os.environ.get("HISHAB_URL", "http://127.0.0.1:8101/stt")   # blank = Whisper only
 KOKORO_URL = os.environ.get("KOKORO_URL", "http://127.0.0.1:8102/tts")   # Kokoro-82M service (kokoro_tts.py)

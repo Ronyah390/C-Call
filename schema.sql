@@ -176,3 +176,45 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_appointments_slot ON appointments (doctor_i
     WHERE status IN ('held', 'booked');
 CREATE INDEX IF NOT EXISTS idx_appointments_date ON appointments (business, appt_date);
 CREATE INDEX IF NOT EXISTS idx_appointments_phone ON appointments (patient_phone);
+
+-- Real estate sales calls: what each customer wants, and the callbacks promised to them
+CREATE TABLE IF NOT EXISTS re_leads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    business TEXT NOT NULL DEFAULT 'default',
+    phone TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    interest TEXT NOT NULL DEFAULT '',
+    project TEXT NOT NULL DEFAULT '',
+    location TEXT NOT NULL DEFAULT '',
+    size TEXT NOT NULL DEFAULT '',
+    budget TEXT NOT NULL DEFAULT '',
+    payment TEXT NOT NULL DEFAULT '',
+    purpose TEXT NOT NULL DEFAULT '',
+    timeline TEXT NOT NULL DEFAULT '',
+    temperature TEXT NOT NULL DEFAULT '',
+    language TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'new',
+    call_id INTEGER,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_re_leads_phone ON re_leads (business, phone);
+
+CREATE TABLE IF NOT EXISTS re_callbacks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    business TEXT NOT NULL DEFAULT 'default',
+    lead_id INTEGER,
+    call_id INTEGER,
+    phone TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    project TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    customer_offer TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    due_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    done_at TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_re_callbacks_status ON re_callbacks (business, status);
